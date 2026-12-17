@@ -146,17 +146,24 @@ inline bool add_interfaces(driver::Driver& driver, const std::vector<const char*
     for (auto& tree : driver.syntaxTrees)
         tree->root().visit(scan);
     for (const auto& name : scan.definitions)
-        if (cells.contains(name))
-            return error("RTL/library definition collision: " + name);
-    std::set<std::string> selected;
+        if (cells.erase(name))
+            std::fprintf(stderr, "sn-slang: Liberty: cell '%s' is also defined in RTL; keeping the RTL definition\n",
+                         name.c_str());
+    std::set<std::string> selected, unusable;
     for (auto* inst : scan.instances)
     {
         std::string name(inst->type.valueText());
         if (!cells.contains(name))
             continue;
-        selected.insert(name);
         if (inst->parameters)
-            return error("cell parameters are unsupported: " + name);
+        {
+            // Parameterized instances cannot match an opaque cell; they fall through as unknown modules.
+            if (unusable.insert(name).second)
+                std::fprintf(stderr, "sn-slang: Liberty: skipping cell '%s' (instantiated with parameters)\n",
+                             name.c_str());
+            continue;
+        }
+        selected.insert(name);
         for (auto* instance : inst->instances)
         {
             for (auto* conn : instance->connections)
@@ -167,6 +174,8 @@ inline bool add_interfaces(driver::Driver& driver, const std::vector<const char*
     std::string source;
     for (const auto& name : selected)
     {
+        if (unusable.contains(name))
+            continue;
         const auto& entry = owner->cells[cells.at(name)];
         const auto* model = entry.model;
         const auto& cell = model->cells[entry.local_id];
@@ -175,7 +184,8 @@ inline bool add_interfaces(driver::Driver& driver, const std::vector<const char*
         auto escaped = identifier(name);
         if (escaped.empty())
             return error("unrepresentable cell name: " + name);
-        source += "(* blackbox *) module " + escaped + "(";
+        std::string cell_source = "(* blackbox *) module " + escaped + "(";
+        std::string skip_reason;
         std::set<std::string> pins;
         unsigned outputs = 0;
         bool first = true;
@@ -189,27 +199,38 @@ inline bool add_interfaces(driver::Driver& driver, const std::vector<const char*
                 continue; // declared through its parent vector port below
             if (pin.invalid || (pin.kind != SN_LIB_PIN_SCALAR && pin.kind != SN_LIB_PIN_BUS) ||
                 (pin.direction != SN_LIB_INPUT && pin.direction != SN_LIB_OUTPUT))
-                return error("unsupported or invalid signal interface in cell: " + name);
+            {
+                skip_reason = "unsupported or invalid signal interface";
+                break;
+            }
             if (pin.kind == SN_LIB_PIN_BUS)
                 for (uint32_t bit = cell.pin_first; bit < cell.pin_first + cell.pin_count; ++bit)
                     if (model->pins[bit].parent == p &&
                         (model->pins[bit].invalid || model->pins[bit].direction != pin.direction))
-                        return error("mixed-direction or invalid bus in cell: " + name);
+                        skip_reason = "mixed-direction or invalid bus";
             std::string port(sn_lib_name(model, pin.name));
             auto ep = identifier(port);
-            if (ep.empty() || !pins.insert(port).second)
-                return error("invalid/duplicate pin in cell: " + name);
-            source += first ? "" : ", ";
+            if (skip_reason.empty() && (ep.empty() || !pins.insert(port).second))
+                skip_reason = "invalid/duplicate pin";
+            if (!skip_reason.empty())
+                break;
+            cell_source += first ? "" : ", ";
             first = false;
-            source += pin.direction == SN_LIB_INPUT ? "input wire " : "output wire ";
+            cell_source += pin.direction == SN_LIB_INPUT ? "input wire " : "output wire ";
             if (pin.kind == SN_LIB_PIN_BUS)
-                source += "[" + std::to_string(pin.bus_from) + ":" + std::to_string(pin.bus_to) + "] ";
-            source += ep;
+                cell_source += "[" + std::to_string(pin.bus_from) + ":" + std::to_string(pin.bus_to) + "] ";
+            cell_source += ep;
             outputs += pin.direction == SN_LIB_OUTPUT;
         }
-        if (!outputs)
-            return error("outputless cells cannot be preserved by SN: " + name);
-        source += "); endmodule\n";
+        if (skip_reason.empty() && !outputs)
+            skip_reason = "no output pins";
+        if (!skip_reason.empty())
+        {
+            // Analog/inout-only cells have no logical function; instances are dropped like unknown modules.
+            std::fprintf(stderr, "sn-slang: Liberty: skipping cell '%s' (%s)\n", name.c_str(), skip_reason.c_str());
+            continue;
+        }
+        source += cell_source + "); endmodule\n";
         if (!entry.scalar)
             std::fprintf(stderr,
                          "sn-slang: Liberty: retaining non-scalar cell '%s' as an opaque macro module\n",

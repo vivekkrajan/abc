@@ -1678,13 +1678,13 @@ static int Sn_CommandLowerMem( Abc_Frame_t * pAbc, int argc, char ** argv )
     if (!Ctx.valid) goto done;
     if (fPreview || !Ctx.memories) { Ret = 0; goto done; }
     pNew = Sn_ManDup(p);
-    if (!pNew) goto done;
+    if (!pNew) { Abc_Print(-1, "Cannot duplicate the SN design.\n"); goto done; }
     Ctx.design = pNew->pDesign;
     Ctx.preview = false;
     Ctx.cache = ABC_ALLOC(sn_module_id_t, Ctx.design->modules.size);
     for (size_t i = 0; i < Ctx.design->modules.size; i++) Ctx.cache[i] = SN_INVALID_ID;
     Mapped = sn_lower_mem_visit(&Ctx, Root, "");
-    if (!Ctx.valid) goto done;
+    if (!Ctx.valid) { Abc_Print(-1, "Memory lowering failed.\n"); goto done; }
     // Replace the selected definition, preserving its public name and all
     // callers. The old body is discarded in both top and non-top modes.
     if (Mapped != Root)
@@ -1701,7 +1701,7 @@ static int Sn_CommandLowerMem( Abc_Frame_t * pAbc, int argc, char ** argv )
             pNew->Top = Last;
         }
     }
-    if (!sn_design_check(Ctx.design, Abc_FrameReadErr(pAbc), false)) goto done;
+    if (!sn_design_check(Ctx.design, Abc_FrameReadErr(pAbc), false)) { Abc_Print(-1, "Design check failed after memory lowering.\n"); goto done; }
     Sn_ManAdvanceRevision(pNew);
     Sn_AbcUpdateMan(pAbc, pNew);
     pNew = NULL;
@@ -1715,7 +1715,7 @@ usage:
                   "\t-I <str> : memory path or instance subtree, relative to selected root\n"
                   "\t-S <num> : width times depth limit per array; intersects path selection\n"
                   "\t-a       : explicitly select all native memories\n"
-                  "\t-c       : toggle disjoint constant writers on one clock [default = no]\n"
+                  "\t-c       : toggle multi-port writers on one clock: disjoint constants, else the last port wins [default = no]\n"
                   "\t-n       : preview expansion and unsupported memories\n"
                   "\t-h       : print the command usage\n"
                   "\t         at least one of -I, -S, -a is required\n"
