@@ -46,6 +46,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -176,6 +177,103 @@ static unsigned normalize_bare_parameter_overrides(std::string_view source, std:
     }
     if (count) normalized.append(source.substr(copied));
     return count;
+}
+
+struct dotf_contents
+{
+    std::vector<std::string> files, incdirs, defines;
+};
+
+static bool read_dotf(const std::string& path, dotf_contents& out, std::unordered_set<std::string>& seen)
+{
+    if (!seen.insert(path).second)
+        return true;
+    std::ifstream in(path);
+    if (!in)
+    {
+        std::fprintf(stderr, "sn-slang: cannot read file list '%s'\n", path.c_str());
+        return false;
+    }
+    auto split_plus = [](const std::string& text, std::vector<std::string>& dest) {
+        size_t pos = 0;
+        while (pos <= text.size())
+        {
+            size_t next = text.find('+', pos);
+            if (next == std::string::npos)
+                next = text.size();
+            if (next > pos)
+                dest.emplace_back(text.substr(pos, next - pos));
+            pos = next + 1;
+        }
+    };
+    std::string line;
+    bool include_next = false;
+    while (std::getline(in, line))
+    {
+        if (auto comment = line.find("//"); comment != std::string::npos)
+            line.erase(comment);
+        size_t pos = 0;
+        while (pos < line.size())
+        {
+            while (pos < line.size() && std::isspace((unsigned char)line[pos]))
+                pos++;
+            size_t end = pos;
+            while (end < line.size() && !std::isspace((unsigned char)line[end]))
+                end++;
+            if (end == pos)
+                break;
+            std::string token = line.substr(pos, end - pos);
+            pos = end;
+            if (include_next)
+            {
+                include_next = false;
+                if (!read_dotf(token, out, seen))
+                    return false;
+            }
+            else if (token == "-f" || token == "-F" || token == "-file")
+                include_next = true;
+            else if (token.rfind("+incdir+", 0) == 0)
+                split_plus(token.substr(8), out.incdirs);
+            else if (token.rfind("+define+", 0) == 0)
+                split_plus(token.substr(8), out.defines);
+            else if (token[0] == '+')
+                continue;
+            else if (token[0] == '-')
+            {
+                std::fprintf(stderr, "sn-slang: unsupported option '%s' in file list '%s'\n", token.c_str(),
+                             path.c_str());
+                return false;
+            }
+            else
+                out.files.push_back(token);
+        }
+    }
+    return true;
+}
+
+static bool add_library_unit(driver::Driver& driver, const char* spec)
+{
+    const char* equals = spec ? std::strchr(spec, '=') : nullptr;
+    if (!equals || equals == spec || !equals[1])
+    {
+        std::fprintf(stderr, "sn-slang: library unit must be name=file.f\n");
+        return false;
+    }
+    std::string name(spec, equals);
+    dotf_contents contents;
+    std::unordered_set<std::string> seen;
+    if (!read_dotf(equals + 1, contents, seen))
+        return false;
+    // The same file may be listed twice; the first occurrence decides the order.
+    std::unordered_set<std::string> unique;
+    std::vector<std::string> files;
+    for (auto& file : contents.files)
+        if (unique.insert(file).second)
+            files.push_back(file);
+    if (files.empty())
+        return true;
+    driver.sourceLoader.addSeparateUnit(files, contents.incdirs, contents.defines, name, {});
+    return true;
 }
 
 static void add_source_with_legacy_parameter_compat(driver::Driver& driver, const char* path)
@@ -514,6 +612,7 @@ struct ModuleImporter
     std::unordered_set<const ValueSymbol*> memory_candidates;
     std::unordered_map<const ValueSymbol*, std::string> memory_hints;
     std::unordered_map<const ValueSymbol*, Memory> memories;
+    std::unordered_map<sn_obj_id_t, sn_obj_id_t> inverted_clocks;
     std::vector<SequentialBlock> sequential_blocks;
     std::unordered_map<const ValueSymbol*, sn_obj_pair_t> sequential_registers;
     std::unordered_map<SelectedValue, sn_obj_pair_t, SelectedValueHash> sequential_selected_registers;
@@ -1204,7 +1303,12 @@ struct ModuleImporter
             if (const auto* conversion = value_expression.as_if<ConversionExpression>())
                 return self(self, conversion->operand());
             if (const auto* member = value_expression.as_if<MemberAccessExpression>())
-                return member->member.as_if<ValueSymbol>();
+            {
+                // Field symbols are shared by every struct instance and array element, so a packed field
+                // cannot be identified by its symbol; its selects are ordinary packed range selects.
+                const auto* field = member->member.as_if<ValueSymbol>();
+                return field && field->getType().isIntegral() ? nullptr : field;
+            }
             return referenced_value(value_expression);
         };
         const ValueSymbol* value = select ? selected_base(selected_base, select->value()) : nullptr;
@@ -1285,7 +1389,7 @@ struct ModuleImporter
         if (!element_type)
             return false;
         ConstantRange range = element_type->getFixedRange();
-        uint32_t bits = width(*element_type);
+        uint32_t bits = element_type->hasFixedRange() ? uint32_t(range.width()) : width(*element_type);
         for (uint32_t offset = 0; offset < bits; offset++)
         {
             int64_t bit_index = range.isDescending() ? int64_t(range.right) + offset
@@ -3883,7 +3987,7 @@ struct ModuleImporter
             uint32_t bits = first_width;
             if (selected.bit >= 0)
             {
-                const Type* second_type = first_type->isUnpackedArray() ? first_type->getArrayElementType() : nullptr;
+                const Type* second_type = first_type->getArrayElementType();
                 if (!first_type->hasFixedRange() || selected.bit < INT32_MIN || selected.bit > INT32_MAX)
                     return SN_INVALID_ID;
                 ConstantRange first_range = first_type->getFixedRange();
@@ -3936,7 +4040,7 @@ struct ModuleImporter
             if (element_type && bits && element_type->hasFixedRange())
             {
                 ConstantRange range = element_type->getFixedRange();
-                uint32_t element_count = element_type->isUnpackedArray() ? uint32_t(range.width()) : bits;
+                uint32_t element_count = uint32_t(range.width());
                 std::vector<sn_obj_id_t> elements;
                 elements.reserve(element_count);
                 for (uint32_t offset = 0; offset < element_count; offset++)
@@ -4741,6 +4845,10 @@ struct ModuleImporter
 
         ModuleImporter& importer;
         std::unordered_set<const ValueSymbol*> candidates;
+        // Arrays written only through constant indices (typically one register per generate entry) are plain
+        // registers, not memories; separate per-field or per-reset-branch writers cannot share word-level ports.
+        std::unordered_set<const ValueSymbol*> constant_written;
+        std::unordered_set<const ValueSymbol*> dynamic_written;
         bool write_allowed = false;
 
         explicit MemoryEligibility(ModuleImporter& importer) :
@@ -4807,7 +4915,12 @@ struct ModuleImporter
                     lvalue = &element->value();
                     selected_element = true;
                     if (selected_element && ValueExpressionBase::isKind(lvalue->kind))
+                    {
+                        const ValueSymbol& written = lvalue->as<ValueExpressionBase>().symbol;
+                        (importer.constant_integer(element->selector()) ? constant_written : dynamic_written)
+                            .insert(&written);
                         return;
+                    }
                     continue;
                 }
                 if (const auto* member = lvalue->as_if<MemberAccessExpression>())
@@ -4937,6 +5050,12 @@ struct ModuleImporter
     {
         MemoryEligibility eligibility(*this);
         body->visit(eligibility);
+        for (const ValueSymbol* symbol : eligibility.constant_written)
+        {
+            const Type* element_type = symbol->getType().getArrayElementType();
+            if (!eligibility.dynamic_written.contains(symbol) && element_type && !element_type->isUnpackedArray())
+                eligibility.candidates.erase(symbol);
+        }
         for (const ValueSymbol* symbol : memory_symbols)
         {
             if (!eligibility.candidates.contains(symbol))
@@ -5956,7 +6075,8 @@ struct ModuleImporter
                 const Type* first = selected->symbol->getType().getArrayElementType();
                 const Type* scalar = first ? first->getArrayElementType() : nullptr;
                 uint32_t bits = width(*range->type);
-                if (!left || !right || !first || !first->hasFixedRange() || (scalar && width(*scalar) != 1))
+                if (!left || !right || !first || !first->hasFixedRange() ||
+                    (scalar && width(*scalar) != 1 && !first->isIntegral()))
                 {
                     if (selected_seen.emplace(*selected).second)
                         selected_targets.push_back(*selected);
@@ -5965,7 +6085,10 @@ struct ModuleImporter
                 auto selected_range = selected_index_range(*range, *left, *right);
                 if (!selected_range)
                     return false;
-                for (uint32_t offset = 0; offset < bits; offset++)
+                uint32_t scalar_bits = scalar ? width(*scalar) : 1;
+                if (!scalar_bits || bits % scalar_bits)
+                    return false;
+                for (uint32_t offset = 0; offset < bits / scalar_bits; offset++)
                 {
                     int64_t index = selected_bit_index(*selected_range, offset);
                     SelectedValue bit{selected->symbol, selected->index, index};
@@ -7174,9 +7297,10 @@ struct ModuleImporter
                                                      : int64_t(range.right) - physical;
                     }
                     SelectedValue selected{target.symbol, index};
-                    if (!environment.selected_values.contains(selected) &&
-                        !sequential_selected_registers.contains(selected) &&
-                        !combinational_selected_placeholders.contains(selected))
+                    if ((!environment.selected_values.contains(selected) &&
+                         !sequential_selected_registers.contains(selected) &&
+                         !combinational_selected_placeholders.contains(selected)) ||
+                        selected_width(selected) != 1)
                     {
                         bit_targets.clear();
                         break;
@@ -7283,9 +7407,10 @@ struct ModuleImporter
                                                      : int64_t(range.right) - physical;
                     }
                     SelectedValue target{variable->symbol, index};
-                    if (!environment.selected_values.contains(target) &&
-                        !sequential_selected_registers.contains(target) &&
-                        !combinational_selected_placeholders.contains(target))
+                    if ((!environment.selected_values.contains(target) &&
+                         !sequential_selected_registers.contains(target) &&
+                         !combinational_selected_placeholders.contains(target)) ||
+                        selected_width(target) != 1)
                     {
                         bit_targets.clear();
                         break;
@@ -7693,15 +7818,18 @@ struct ModuleImporter
                 bool whole_element_target = environment.selected_values.contains(*selected) ||
                                             sequential_selected_registers.contains(*selected) ||
                                             combinational_selected_placeholders.contains(*selected);
-                if (!whole_element_target && scalar_width == 1)
+                if (!whole_element_target && scalar_width && (scalar_width == 1 || element_type->isIntegral()) &&
+                    bits % scalar_width == 0)
                 {
-                    for (uint32_t bit = 0; bit < bits; bit++)
+                    for (uint32_t bit = 0; bit < bits / scalar_width; bit++)
                     {
                         int64_t index = selected_bit_index(*selected_range, bit);
                         SelectedValue target{selected->symbol, selected->index, index};
-                        sn_obj_id_t slice = sn_module_add_slice(module, value, int32_t(bit), int32_t(bit), nullptr);
+                        int32_t low = int32_t(bit * scalar_width);
+                        sn_obj_id_t slice = sn_module_add_slice(module, value, low + int32_t(scalar_width) - 1, low,
+                                                                nullptr);
                         environment.selected_values[target] = slice;
-                        if (!mark_procedural_assigned(environment, target, 0, 1))
+                        if (!mark_procedural_assigned(environment, target, 0, scalar_width))
                             return false;
                     }
                     return true;
@@ -7837,13 +7965,19 @@ struct ModuleImporter
                     sn_module_add_operator(module, SN_BIT_OR, whole_bits, false, 2, merged_fanins, nullptr);
                 return mark_procedural_assigned(environment, &named->symbol, uint32_t(bit_offset), bits);
             }
-            for (uint32_t offset = 0; offset < bits; offset++)
+            const Type* range_element_type = named->symbol.getType().getArrayElementType();
+            uint32_t range_element_width = range_element_type ? width(*range_element_type) : 1;
+            if (!range_element_width || bits % range_element_width)
+                return false;
+            for (uint32_t offset = 0; offset < bits / range_element_width; offset++)
             {
                 int64_t index = selected_bit_index(*selected_range, offset);
                 SelectedValue selected{&named->symbol, index};
-                sn_obj_id_t bit = sn_module_add_slice(module, value, int32_t(offset), int32_t(offset), nullptr);
+                int32_t low = int32_t(offset * range_element_width);
+                sn_obj_id_t bit = sn_module_add_slice(module, value, low + int32_t(range_element_width) - 1, low,
+                                                      nullptr);
                 environment.selected_values[selected] = bit;
-                if (!mark_procedural_assigned(environment, selected, 0, 1))
+                if (!mark_procedural_assigned(environment, selected, 0, range_element_width))
                     return false;
             }
             return true;
@@ -9404,9 +9538,7 @@ struct ModuleImporter
                         sn_obj_connect(module, placeholder, 0, value);
                     return true;
                 }
-                if (external_drivers && !external_drivers->empty())
-                {
-                    sn_obj_id_t replacement = materialize_partial_drivers(bits, is_signed, *external_drivers);
+                auto substitute_placeholder = [&](sn_obj_id_t replacement, sn_obj_id_t root) -> sn_obj_id_t {
                     std::unordered_map<sn_obj_id_t, sn_obj_id_t> replacements;
                     replacements.emplace(placeholder, replacement);
                     auto substitute = [&](auto&& self, sn_obj_id_t object) -> sn_obj_id_t {
@@ -9441,7 +9573,12 @@ struct ModuleImporter
                         replacements.emplace(object, result);
                         return result;
                     };
-                    value = substitute(substitute, value);
+                    return substitute(substitute, root);
+                };
+                if (external_drivers && !external_drivers->empty())
+                {
+                    sn_obj_id_t replacement = materialize_partial_drivers(bits, is_signed, *external_drivers);
+                    value = substitute_placeholder(replacement, value);
                     if (value == SN_INVALID_ID)
                     {
                         std::fprintf(stderr, "sn-slang: cannot resolve the base of a procedural value\n");
@@ -9568,8 +9705,20 @@ struct ModuleImporter
                 auto [data, enable] = separate_hold(separate_hold, value, false);
                 if (data == SN_INVALID_ID)
                 {
-                    std::fprintf(stderr, "sn-slang: inferred latch does not have a simple enable condition\n");
-                    return false;
+                    // Bits left unassigned on some paths cannot be expressed as a simple latch enable. SN is
+                    // two-state, so (like undriven signals) such held bits are concretized to zero.
+                    std::vector<uint32_t> zero_fill(sn_const_word_count(bits));
+                    sn_obj_id_t zero_old = sn_module_add_const(module, bits, is_signed, zero_fill.data(), nullptr);
+                    sn_obj_id_t concrete = substitute_placeholder(zero_old, value);
+                    if (concrete == SN_INVALID_ID)
+                    {
+                        std::fprintf(stderr, "sn-slang: inferred latch does not have a simple enable condition\n");
+                        return false;
+                    }
+                    sn_obj_connect(module, latch.in, 0, zero_data);
+                    sn_reg_set_fanin(module, latch.out, SN_REG_ENABLE, zero_enable);
+                    sn_obj_connect(module, placeholder, 0, concrete);
+                    return true;
                 }
                 sn_obj_connect(module, placeholder, 0, latch.out);
                 sn_obj_connect(module, latch.in, 0, data);
@@ -9889,6 +10038,7 @@ struct ModuleImporter
                              static_cast<long long>(target.index));
             std::fprintf(stderr, "\n");
         };
+        std::map<std::pair<sn_obj_id_t, bool>, std::vector<ProceduralValues::MemoryWrite>> deferred_memory_writes;
         for (const SequentialBlock& sequential : sequential_blocks)
         {
             const Statement* normal_statement = sequential.synchronous_body;
@@ -10052,10 +10202,68 @@ struct ModuleImporter
                 sn_obj_id_t next = next_values.selected_values.at(target);
                 sn_obj_connect(module, pair.in, 0, next);
             }
-            std::vector<ProceduralValues::MemoryWrite> writes = next_values.memory_writes;
+            // Memory writes from every block on the same clock are folded together: separate always_ff blocks
+            // commonly update different fields of one memory word.
+            auto& deferred = deferred_memory_writes[{sequential.clock, (sequential.flags & SN_REG_CLOCK_NEGEDGE) != 0}];
+            deferred.insert(deferred.end(), next_values.memory_writes.begin(), next_values.memory_writes.end());
+        }
+        for (auto& [clock_key, writes] : deferred_memory_writes)
+        {
+            struct
+            {
+                sn_obj_id_t clock;
+                uint32_t flags;
+            } sequential{clock_key.first, clock_key.second ? uint32_t(SN_REG_CLOCK_NEGEDGE) : 0u};
             // SN memory ports write complete words. Preserve source-order, masked-write semantics by folding an
             // earlier word into the unmodified bits of a later partial write when their enabled addresses collide,
             // then disabling the superseded earlier port for that address.
+            // Unmasked writes to the same constant word (for example a synchronous reset branch and an enabled
+            // data branch of one register element) merge into one port; the later write takes priority.
+            auto same_constant_address = [&](sn_obj_id_t a, sn_obj_id_t b) {
+                if (a == b)
+                    return true;
+                auto is_const = [&](sn_obj_id_t o) {
+                    sn_obj_type_t t = sn_obj_type(module, o);
+                    return t == SN_CONST || t == SN_CONST0 || t == SN_CONST1;
+                };
+                if (!is_const(a) || !is_const(b) || sn_obj_width(module, a) != sn_obj_width(module, b) ||
+                    sn_obj_is_signed(module, a) != sn_obj_is_signed(module, b))
+                    return false;
+                for (uint32_t k = 0; k < sn_const_word_count(sn_obj_width(module, a)); k++)
+                    if (sn_const_word(module, a, k) != sn_const_word(module, b, k))
+                        return false;
+                return true;
+            };
+            for (size_t i = 0; i < writes.size(); i++)
+                for (size_t j = i + 1; j < writes.size();)
+                {
+                    if (writes[i].memory != writes[j].memory ||
+                        !same_constant_address(writes[i].address, writes[j].address) ||
+                        sn_obj_width(module, writes[i].data) != sn_obj_width(module, writes[j].data))
+                    {
+                        j++;
+                        continue;
+                    }
+                    sn_obj_id_t later = writes[j].data;
+                    if (writes[j].mask != SN_INVALID_ID)
+                    {
+                        uint32_t bits = sn_obj_width(module, later);
+                        sn_obj_id_t inverse =
+                            sn_module_add_operator(module, SN_BIT_NOT, bits, false, 1, &writes[j].mask, nullptr);
+                        sn_obj_id_t kept[2] = {writes[i].data, inverse};
+                        sn_obj_id_t taken[2] = {writes[j].data, writes[j].mask};
+                        sn_obj_id_t parts[2] = {
+                            sn_module_add_operator(module, SN_BIT_AND, bits, false, 2, taken, nullptr),
+                            sn_module_add_operator(module, SN_BIT_AND, bits, false, 2, kept, nullptr)};
+                        sn_obj_id_t combined = sn_module_add_operator(module, SN_BIT_OR, bits, false, 2, parts, nullptr);
+                        later = sn_module_add_mux(module, writes[i].enable, combined, later, nullptr);
+                    }
+                    writes[i].data = sn_module_add_mux(module, writes[j].enable, later, writes[i].data, nullptr);
+                    writes[i].mask = SN_INVALID_ID;
+                    sn_obj_id_t enable_fanins[2] = {writes[i].enable, writes[j].enable};
+                    writes[i].enable = sn_module_add_operator(module, SN_LOG_OR, 1, false, 2, enable_fanins, nullptr);
+                    writes.erase(writes.begin() + j);
+                }
             for (size_t i = 0; i < writes.size(); i++)
                 for (size_t j = i + 1; j < writes.size(); j++)
                 {
@@ -10097,8 +10305,14 @@ struct ModuleImporter
             {
                 if (sequential.flags & SN_REG_CLOCK_NEGEDGE)
                 {
-                    sn_obj_id_t inverted_clock =
-                        sn_module_add_operator(module, SN_LOG_NOT, 1, false, 1, &sequential.clock, nullptr);
+                    auto cached = inverted_clocks.find(sequential.clock);
+                    if (cached == inverted_clocks.end())
+                        cached = inverted_clocks
+                                     .emplace(sequential.clock,
+                                              sn_module_add_operator(module, SN_LOG_NOT, 1, false, 1,
+                                                                     &sequential.clock, nullptr))
+                                     .first;
+                    sn_obj_id_t inverted_clock = cached->second;
                     const Memory& memory = memories.at(write.memory);
                     sn_module_add_mem_write(module, memory.pair.in, inverted_clock, write.enable, write.data,
                                             write.address, nullptr);
@@ -10235,7 +10449,12 @@ struct ModuleImporter
             std::string path = inst.getHierarchicalPath();
             std::string prefix = body->getHierarchicalPath() + ".";
             if (path.starts_with(prefix))
+            {
                 name = path.substr(prefix.size());
+                // Slang re-escapes irregular instance names as "\\name "; SN names must not carry the escape.
+                name.erase(std::remove_if(name.begin(), name.end(), [](char c) { return c == '\\' || c == ' '; }),
+                           name.end());
+            }
         }
         sn_obj_id_t object = cell != SN_LIB_NONE ?
             sn_module_add_library_gate(module, cell, inputs.data(), name.c_str(), nullptr) :
@@ -11090,7 +11309,10 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
                                    const char* liberty_cache_dir = nullptr,
                                    int include_directory_count = 0, const char* const* include_directories = nullptr,
                                    int library_source_count = 0, const char* const* library_sources = nullptr,
-                                   const char* port_layout_file = nullptr, bool preserve_state = false)
+                                   const char* port_layout_file = nullptr, bool preserve_state = false,
+                                   int library_map_count = 0, const char* const* library_maps = nullptr,
+                                   bool systemverilog_all = false,
+                                   int library_unit_count = 0, const char* const* library_units = nullptr)
 {
     using clock = std::chrono::steady_clock;
     if (timing)
@@ -11177,7 +11399,8 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
     // Some synthesis-oriented RTL uses this spelling around unavailable simulation-only includes, so filtering
     // must happen before parsing and elaboration.
     driver.options.translateOffOptions.emplace_back("pragma,translate_off,translate_on");
-    driver.options.keywordMapping.emplace_back("...*.v", parsing::KeywordVersion::v1364_2005);
+    if (!systemverilog_all)
+        driver.options.keywordMapping.emplace_back("...*.v", parsing::KeywordVersion::v1364_2005);
     // Legacy parameterized functions often contain out-of-range references in case branches that are unreachable
     // for a particular specialization. Commercial Verilog tools traditionally accept this synthesis idiom.
     driver.options.warningOptions.emplace_back("no-index-oob");
@@ -11200,6 +11423,20 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
         }
         driver.options.defines.emplace_back(defines[i]);
     }
+    for (int i = 0; i < library_map_count; i++)
+    {
+        if (!library_maps || !library_maps[i] || !*library_maps[i])
+        {
+            std::fprintf(stderr, "sn-slang: library map path cannot be empty\n");
+            return nullptr;
+        }
+        driver.sourceLoader.addLibraryMaps(library_maps[i], {}, driver.createParseOptionBag());
+    }
+    for (int i = 0; i < library_unit_count; i++)
+    {
+        if (!add_library_unit(driver, library_units ? library_units[i] : nullptr))
+            return nullptr;
+    }
     for (int i = 0; i < file_count; i++)
     {
         if (!file_paths[i])
@@ -11212,9 +11449,14 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
     if (!driver.processOptions() || !driver.parseAllSources())
         return nullptr;
 
+    std::vector<std::string> unit_names;
+    for (int i = 0; i < library_unit_count; i++)
+        if (library_units && library_units[i] && std::strchr(library_units[i], '='))
+            unit_names.emplace_back(library_units[i], std::strchr(library_units[i], '='));
     sn_library_t* parsed_library = nullptr;
     if (!libraries.empty() &&
-        !sn_slang_liberty::add_interfaces(driver, libraries, top_module, liberty_cache_dir, parsed_library))
+        !sn_slang_liberty::add_interfaces(driver, libraries, top_module, liberty_cache_dir, parsed_library,
+                                          unit_names))
         return nullptr;
     std::unique_ptr<sn_library_t, decltype(&sn_library_release)> library(parsed_library, sn_library_release);
 
@@ -11497,7 +11739,9 @@ extern "C" sn_design_t* sn_slang_read_files_top_options_timed(int file_count, co
                           options->liberty_count, options->liberty_files, options->unknown_module_policy,
                           options->liberty_cache_dir, options->include_directory_count, options->include_directories,
                           options->library_source_count, options->library_sources, options->port_layout_file,
-                          options->preserve_state);
+                          options->preserve_state, options->library_map_count, options->library_maps,
+                          options->systemverilog_all, options->library_unit_count,
+                          options->library_units);
 }
 
 extern "C" bool sn_slang_write_binary_files_top_options_timed(int file_count, const char* const* file_paths,
