@@ -1723,13 +1723,12 @@ usage:
                   "\t         lower selected native arrays to registers and read muxes\n"
                   "\t-M <str> : selected module and hierarchy [default = current top]\n"
                   "\t-I <str> : memory path or instance subtree, relative to selected root\n"
-                  "\t-S <num> : limit width times declared depth per array, intersecting path selection\n"
+                  "\t-S <num> : width times depth limit per array; intersects path selection\n"
                   "\t-a       : explicitly select all native memories\n"
                   "\t-c       : toggle multiple writers on one clock [default = no]\n"
                   "\t-n       : preview expansion and unsupported memories\n"
                   "\t-h       : print the command usage\n"
                   "\t         at least one of -I, -S, -a is required\n"
-                  "\t         preview and lowering omit trailing words beyond all port addresses\n"
                   "\t         -c gives the highest enabled SN port priority on collisions\n"
                   "\t         -a -c skips unsupported memories and reports each skip\n"
                   "\t         out-of-range reads are zero; writes are ignored\n");
@@ -3039,6 +3038,12 @@ done:
     return Status;
 }
 
+typedef struct
+{
+    FILE * pProgress;
+    int    nElaConeCap;
+} Sn_MapCellContext_t;
+
 static Abc_Ntk_t * Sn_MapCellPartition( void * pContext, sn_module_id_t Module, const char * pName, Mini_Aig_t * pMini )
 {
     extern Gia_Man_t * Gia_ManFromMiniAig( Mini_Aig_t *, Vec_Int_t **, int );
@@ -3049,7 +3054,8 @@ static Abc_Ntk_t * Sn_MapCellPartition( void * pContext, sn_module_id_t Module, 
     Abc_Ntk_t * pNtk = NULL;
     Jf_Par_t Pars;
     char Name[64];
-    FILE * pProgress = (FILE *)pContext;
+    Sn_MapCellContext_t * pCtx = (Sn_MapCellContext_t *)pContext;
+    FILE * pProgress = pCtx->pProgress;
     abctime Started = Abc_Clock();
     if ( pProgress )
     {
@@ -3071,6 +3077,7 @@ static Abc_Ntk_t * Sn_MapCellPartition( void * pContext, sn_module_id_t Module, 
         Vec_PtrPush(pGia->vNamesOut, Abc_UtilStrsav(Name));
     }
     Nf_ManSetDefaultPars(&Pars);
+    Pars.nElaConeCap = pCtx->nElaConeCap;
     pMapped = Nf_ManPerformMapping(pGia, &Pars);
     if ( pMapped && Gia_ManHasCellMapping(pMapped) )
     {
@@ -3112,15 +3119,25 @@ static int Sn_CommandMapCell( Abc_Frame_t * pAbc, int argc, char ** argv )
     Sn_MioBindings_t * pBindings;
     sn_map_cell_stats_t Stats;
     const char * pReason = NULL;
+    Sn_MapCellContext_t Ctx = { NULL, 0 };
     int c, fVerbose = 0;
     abctime Started;
     Extra_UtilGetoptReset();
-    while ( (c = Extra_UtilGetopt(argc, argv, "vh")) != EOF )
-        if (c == 'v') fVerbose ^= 1;
-        else goto usage;
+    while ( (c = Extra_UtilGetopt(argc, argv, "Evh")) != EOF )
+        switch ( c )
+        {
+        case 'E':
+            if ( globalUtilOptind >= argc ) goto usage;
+            Ctx.nElaConeCap = atoi(argv[globalUtilOptind++]);
+            if ( Ctx.nElaConeCap < 0 ) goto usage;
+            break;
+        case 'v': fVerbose ^= 1; break;
+        default: goto usage;
+        }
     if ( argc != globalUtilOptind ) goto usage;
     if ( !Sn_CommandCheckDesign(pAbc) ) return 1;
     p = Sn_AbcGetMan(pAbc);
+    Ctx.pProgress = fVerbose ? pAbc->Out : NULL;
     if ( !p->pDesign->library || !p->TargetModels.size || !p->TargetGenlibSignature ||
          p->TargetGenlibSignature != Sn_GenlibSignature((Mio_Library_t *)Abc_FrameReadLibGen()) )
     {
@@ -3134,7 +3151,7 @@ static int Sn_CommandMapCell( Abc_Frame_t * pAbc, int argc, char ** argv )
     if ( !pWork ) return 1;
     Started = Abc_Clock();
     if ( !sn_design_map_cell_hierarchy(pWork->pDesign, pWork->Top, (Mio_Library_t *)Abc_FrameReadLibGen(),
-            Sn_MapCellPartition, fVerbose ? pAbc->Out : NULL, &Stats, &pReason) || !sn_design_check(pWork->pDesign, pAbc->Err, false) )
+            Sn_MapCellPartition, &Ctx, &Stats, &pReason) || !sn_design_check(pWork->pDesign, pAbc->Err, false) )
     {
         Abc_Print(-1, "@map_cell refused in module %u: %s; SN and ABC workspaces are unchanged.\n",
                   Stats.failed_module, pReason ? pReason : "invalid reconstruction");
@@ -3150,10 +3167,11 @@ static int Sn_CommandMapCell( Abc_Frame_t * pAbc, int argc, char ** argv )
                 (unsigned long long)Stats.mapping_ands, (unsigned long long)Stats.constant_loop_bits);
     return 0;
 usage:
-    Abc_Print(-2, "usage: @map_cell [-vh]\n"
+    Abc_Print(-2, "usage: @map_cell [-E num] [-vh]\n"
                  "  Maps each reachable module definition with nf, preserving hierarchy and state/macro cuts.\n"
                  "  Proves wiring-constant loop inputs before mapping; retains all boundary slots.\n"
                  "  Serial in-process mapping; requires @read_lib; leaves ABC workspaces unchanged.\n"
+                 "  -E num bounds the cone entries re-evaluated per match in exact-area recovery (0 = unlimited, default).\n"
                  "  -v prints progress and mapper runtime for each definition.\n");
     return 1;
 }

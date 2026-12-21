@@ -344,6 +344,7 @@ struct Jf_Par_t_
     int            nRoundsEla;
     int            nRelaxRatio;
     int            nCoarseLimit;
+    int            nElaConeCap;     // max cone entries re-evaluated per match in exact-area recovery (0 = unlimited)
     int            nAreaTuner;
     int            nReqTimeFlex;
     int            nVerbLimit;
