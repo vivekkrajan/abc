@@ -502,10 +502,24 @@ struct TranslateOffCache
         auto [entry, inserted] = buffers.try_emplace(location.buffer());
         if (inserted)
         {
+            // Only the synthesis spellings that the preprocessor also honors count; tool-specific prefixes such as
+            // "collage-pragma" are not synthesis directives and must not hide logic.
+            auto honored_prefix = [&](size_t offset) {
+                size_t end = offset;
+                while (end > 0 && (source[end - 1] == ' ' || source[end - 1] == '\t'))
+                    end--;
+                size_t begin = end;
+                while (begin > 0 && (std::isalnum(static_cast<unsigned char>(source[begin - 1])) ||
+                                     source[begin - 1] == '_' || source[begin - 1] == '-'))
+                    begin--;
+                std::string_view word = source.substr(begin, end - begin);
+                return word == "synopsys" || word == "synthesis" || word == "pragma";
+            };
             auto collect = [&](std::string_view text, std::vector<size_t>& offsets) {
                 for (size_t offset = source.find(text); offset != std::string_view::npos;
                      offset = source.find(text, offset + 1))
-                    offsets.push_back(offset);
+                    if (honored_prefix(offset))
+                        offsets.push_back(offset);
             };
             collect("translate_off", entry->second.off);
             collect("translate_on", entry->second.on);
@@ -755,6 +769,7 @@ struct ModuleImporter
     std::unordered_map<const ValueSymbol*, std::vector<const Expression*>> additional_value_assignments;
     std::unordered_map<const ValueSymbol*, std::vector<sn_obj_id_t>> additional_value_drivers;
     std::unordered_set<const ValueSymbol*> inout_symbols;
+    std::unordered_map<const ValueSymbol*, sn_obj_id_t> inout_pi_objects;
     std::unordered_map<const ValueSymbol*, const Expression*> inout_assignments;
     std::unordered_map<const ValueSymbol*, sn_obj_id_t> inout_drivers;
     std::unordered_map<const ValueSymbol*, std::vector<PartialDriver>> inout_parts;
@@ -1359,6 +1374,17 @@ struct ModuleImporter
             // Analog or pad-like nets joined by opaque macros cannot be resolved logically.
             std::fprintf(stderr, "sn-slang: warning: approximating shared pad net '%.*s' with its first driver\n",
                          int(symbol.name.size()), symbol.name.data());
+            // An input port wired to a macro inout pin is only driven from outside; readers must see the port.
+            if (!inout_symbols.contains(&symbol))
+            {
+                if (sn_obj_type(module, first) == SN_PI && is_macro_output(second))
+                    return first;
+                if (sn_obj_type(module, second) == SN_PI && is_macro_output(first))
+                    return second;
+            }
+            // Keep the macro driver over a port or constant so that the macro survives dead-instance removal.
+            if (!is_macro_output(first) && is_macro_output(second))
+                return second;
             return first;
         }
         if (first_z_it == constant_z_masks.end() && second_z_it == constant_z_masks.end())
@@ -2542,6 +2568,7 @@ struct ModuleImporter
             sn_obj_id_t input = sn_module_add_pi(module, bits, port->getType().isSigned(), name.c_str());
             add_metadata(input, *value);
             values.emplace(value, input);
+            inout_pi_objects.emplace(value, input);
             if (port->direction == ArgumentDirection::InOut)
                 inout_symbols.emplace(value);
         }
@@ -10638,6 +10665,7 @@ struct ModuleImporter
         // checked procedural driver legality. Lower all combinational processes into one aggregate environment so
         // disjoint field assignments share one placeholder and are connected only after the last process.
         ProceduralValues environment;
+        std::unordered_map<const ValueSymbol*, sn_obj_id_t> latch_pending_values;
         for (const auto& [symbol, placeholder] : combinational_placeholders)
             environment.values.emplace(symbol, placeholder);
         for (const auto& [selected, placeholder] : combinational_selected_placeholders)
@@ -10682,6 +10710,20 @@ struct ModuleImporter
                 std::fprintf(stderr, "sn-slang: lowering failed for the procedural block at line %zu\n",
                              location ? source_manager->getLineNumber(location) : 0);
                 return false;
+            }
+            if (procedural->procedureKind == ProceduralBlockKind::AlwaysLatch)
+            {
+                // Later processes read the latch output, not the value it is about to capture.
+                for (const ValueSymbol* target : targets)
+                {
+                    auto value = environment.values.find(target);
+                    auto placeholder = combinational_placeholders.find(target);
+                    if (value == environment.values.end() || placeholder == combinational_placeholders.end() ||
+                        value->second == placeholder->second)
+                        continue;
+                    latch_pending_values[target] = value->second;
+                    value->second = placeholder->second;
+                }
             }
             if (std::getenv("SN_PROGRESS"))
                 std::fprintf(stderr,
@@ -10909,8 +10951,14 @@ struct ModuleImporter
                             return true;
                 return false;
             };
-            for (const auto& [symbol, value] : ordered_bindings(environment.values))
+            for (const auto& [symbol, bound_value] : ordered_bindings(environment.values))
             {
+                sn_obj_id_t value = bound_value;
+                auto pending = latch_pending_values.find(symbol);
+                auto symbol_placeholder = combinational_placeholders.find(symbol);
+                if (pending != latch_pending_values.end() && symbol_placeholder != combinational_placeholders.end() &&
+                    value == symbol_placeholder->second)
+                    value = pending->second;
                 if (is_automatic_value(*symbol))
                     continue; // Automatic block and loop variables do not become module outputs or latches.
                 auto placeholder = combinational_placeholders.find(symbol);
@@ -12478,9 +12526,25 @@ struct ModuleImporter
                 const PortConnection* connection = pending.symbol->getPortConnection(*port);
                 const Expression* expression = connection ? connection->getExpression() : nullptr;
                 sn_obj_id_t input = SN_INVALID_ID;
-                if (expression)
+                if (expression && port->direction == ArgumentDirection::InOut)
+                {
+                    // A child inout pin sees the pad side of a module inout port, not the net it drives itself.
+                    const Expression* target = expression;
+                    if (const auto* assignment = target->as_if<AssignmentExpression>())
+                        target = &assignment->left();
+                    while (const auto* conversion = target->as_if<ConversionExpression>())
+                        target = &conversion->operand();
+                    if (const auto* named = target->as_if<NamedValueExpression>())
+                    {
+                        auto pi = inout_pi_objects.find(&named->symbol);
+                        if (pi != inout_pi_objects.end() &&
+                            sn_obj_width(module, pi->second) == width(port->getType()))
+                            input = pi->second;
+                    }
+                }
+                if (input == SN_INVALID_ID && expression)
                     input = lower_expression(*expression);
-                else
+                else if (input == SN_INVALID_ID)
                     input = lower_zero(port->getType());
                 if (input == SN_INVALID_ID)
                     return false;
@@ -12607,10 +12671,23 @@ struct ModuleImporter
                 else if (instance != inout_drivers.end())
                     driver = instance->second;
                 else
+                {
+                    // A macro driving the pad through its own inout pin owns the output slot.
+                    sn_obj_id_t net = lower_value(*value);
+                    if (net != SN_INVALID_ID && sn_obj_type(module, net) == SN_FAN)
+                    {
+                        sn_obj_id_t owner = sn_fan_owner(module, net);
+                        if (owner != SN_INVALID_ID && sn_obj_type(module, owner) == SN_INST &&
+                            sn_module_is_blackbox(sn_design_get_module_const(
+                                module->design, sn_inst_module_id(module, owner))))
+                            driver = net;
+                    }
                     // Preserve the output slot of every inout so subsequent
                     // inst output indices remain aligned. SN is two-state,
                     // so an undriven Z is represented by zero.
-                    driver = lower_zero(port->getType());
+                    if (driver == SN_INVALID_ID)
+                        driver = lower_zero(port->getType());
+                }
             }
             else if (value)
                 driver = lower_value(*value);
