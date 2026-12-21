@@ -32,6 +32,37 @@ typedef struct sn_ff_map_stats_t
     size_t discarded_init_bits;
 } sn_ff_map_stats_t;
 
+// Splits "<base>_<digits>" and returns the base length, or 0 when the name has no numeric suffix.
+static inline size_t sn_ff_index_suffix(const char* name, unsigned* index)
+{
+    size_t length = strlen(name), digits = 0;
+    while (digits < length && name[length - 1 - digits] >= '0' && name[length - 1 - digits] <= '9')
+        ++digits;
+    if (!digits || digits > 9 || digits + 1 >= length || name[length - 1 - digits] != '_')
+        return 0;
+    *index = (unsigned)atoi(name + length - digits);
+    return length - digits - 1;
+}
+
+// True when a neighbouring register is another bit of the same blasted vector ("<base>_<n>").
+static inline bool sn_ff_is_blasted_bit(const sn_module_t* module, size_t position, const char* name, size_t base_length)
+{
+    for (int step = -1; step <= 1; step += 2)
+    {
+        if ((step < 0 && !position) || (step > 0 && position + 1 >= module->type_objects[SN_REG_OUT].size))
+            continue;
+        sn_obj_id_t other = sn_vec_at(sn_obj_id_t, &module->type_objects[SN_REG_OUT], position + step);
+        if (sn_obj_name_id(module, other) == SN_INVALID_ID)
+            continue;
+        const char* other_name = sn_obj_name(module, other);
+        unsigned index;
+        size_t other_base = other_name ? sn_ff_index_suffix(other_name, &index) : 0;
+        if (other_base == base_length && !strncmp(other_name, name, base_length))
+            return true;
+    }
+    return false;
+}
+
 static inline sn_obj_id_t sn_ff_invert(sn_module_t* module, sn_obj_id_t input,
                                       sn_obj_id_t* cache, size_t cache_size)
 {
@@ -253,13 +284,10 @@ static inline bool sn_design_map_ff_options(sn_design_t* design, sn_module_id_t 
                 reason = "async set with higher-priority reset requires joint control semantics";
                 goto cleanup;
             }
-            if (async_reset && reset_value != SN_INVALID_ID &&
+            // A non-constant asynchronous reset value (async load) needs a cell with both clear and preset.
+            bool dyn_reset = async_reset && reset_value != SN_INVALID_ID &&
                 sn_obj_type(module, reset_value) != SN_CONST && sn_obj_type(module, reset_value) != SN_CONST0 &&
-                sn_obj_type(module, reset_value) != SN_CONST1)
-            {
-                reason = "asynchronous reset value is not constant";
-                goto cleanup;
-            }
+                sn_obj_type(module, reset_value) != SN_CONST1;
             if (latch)
             {
                 data = sn_ff_latch_data(module, data, clock);
@@ -285,7 +313,7 @@ static inline bool sn_design_map_ff_options(sn_design_t* design, sn_module_id_t 
                 uint32_t chosen = SN_LIB_NONE;
                 bool phase = false, output_phase = false;
                 double best_area = HUGE_VAL;
-                bool reset_bit = async_set || (async_reset && reset_value != SN_INVALID_ID && sn_const_bit(module, reset_value, bit));
+                bool reset_bit = async_set || (async_reset && !dyn_reset && reset_value != SN_INVALID_ID && sn_const_bit(module, reset_value, bit));
                 if (initial != SN_INVALID_ID && (mask == SN_INVALID_ID || sn_const_bit(module, mask, bit)))
                 {
                     if (!discard_init)
@@ -299,7 +327,8 @@ static inline bool sn_design_map_ff_options(sn_design_t* design, sn_module_id_t 
                 {
                     const sn_seq_info_t* candidate = &candidates[cell];
                     if (!target_cells[cell] || !candidate->state || candidate->map_reason || candidate->latch != latch ||
-                        ((async_reset || async_set) && candidate->clear == 0 && candidate->preset == 0))
+                        ((async_reset || async_set) && candidate->clear == 0 && candidate->preset == 0) ||
+                        (dyn_reset && (candidate->clear == 0 || candidate->preset == 0)))
                         continue;
                     const sn_library_cell_t* cell_interface = &library->cells[cell];
                     double area = cell_interface->model->cells[cell_interface->local_id].area;
@@ -318,7 +347,7 @@ static inline bool sn_design_map_ff_options(sn_design_t* design, sn_module_id_t 
                     output_phase = (output & 1) != 0;
                     // Prefer clear when both controls exist; the unused
                     // control is tied inactive, making collisions unreachable.
-                    phase = async_reset || async_set ? reset_bit != (candidate->clear == 0) : output_phase;
+                    phase = dyn_reset ? output_phase : async_reset || async_set ? reset_bit != (candidate->clear == 0) : output_phase;
                 }
                 if (chosen == SN_LIB_NONE)
                 {
@@ -353,7 +382,23 @@ static inline bool sn_design_map_ff_options(sn_design_t* design, sn_module_id_t 
                 bool invert_clock = ((candidate->clock & 1) != 0) != (!latch && (flags & SN_REG_CLOCK_NEGEDGE));
                 pins[(candidate->clock >> 1) - 1] = invert_clock ? sn_ff_invert(module, clock, inverted, object_count) : clock;
                 stats->clock_inversions += invert_clock;
-                if (async_reset || async_set)
+                if (dyn_reset)
+                {
+                    bool reset_low = (flags & SN_REG_RESET_NEGEDGE) != 0;
+                    sn_obj_id_t active = reset_low ? sn_ff_invert(module, reset, inverted, object_count) : reset;
+                    sn_obj_id_t value = sn_ff_bit(module, reset_value, bit);
+                    sn_obj_id_t pair_one[2] = {active, value};
+                    sn_obj_id_t pair_zero[2] = {active, sn_ff_invert(module, value, inverted, object_count)};
+                    sn_obj_id_t to_one = sn_module_add_operator(module, SN_BIT_AND, 1, false, 2, pair_one, NULL);
+                    sn_obj_id_t to_zero = sn_module_add_operator(module, SN_BIT_AND, 1, false, 2, pair_zero, NULL);
+                    sn_obj_id_t clear_active = phase ? to_one : to_zero;
+                    sn_obj_id_t preset_active = phase ? to_zero : to_one;
+                    pins[(candidate->clear >> 1) - 1] = (candidate->clear & 1) ?
+                        sn_ff_invert(module, clear_active, inverted, object_count) : clear_active;
+                    pins[(candidate->preset >> 1) - 1] = (candidate->preset & 1) ?
+                        sn_ff_invert(module, preset_active, inverted, object_count) : preset_active;
+                }
+                else if (async_reset || async_set)
                 {
                     sn_obj_id_t control = async_reset ? reset : set;
                     bool active_low = (flags & (async_reset ? SN_REG_RESET_NEGEDGE : SN_REG_SET_NEGEDGE)) != 0;
@@ -364,15 +409,28 @@ static inline bool sn_design_map_ff_options(sn_design_t* design, sn_module_id_t 
                 sn_expr_lit_t active_port = async_reset || async_set ?
                     (candidate->clear ? candidate->clear : candidate->preset) : 0;
                 sn_expr_lit_t async_ports[] = {candidate->clear, candidate->preset};
-                for (unsigned port = 0; port < 2; ++port)
+                for (unsigned port = 0; port < 2 && !dyn_reset; ++port)
                     if (async_ports[port] && async_ports[port] != active_port)
                     {
                         uint32_t inactive = async_ports[port] & 1;
                         pins[(async_ports[port] >> 1) - 1] = sn_module_add_const(module, 1, false, &inactive, NULL);
                         ++stats->inactive_ties;
                     }
-                char name[80];
-                snprintf(name, sizeof(name), "sn_ff_%u_%u", reg, bit);
+                char name[512];
+                const char* reg_name = sn_obj_name_id(module, reg) != SN_INVALID_ID ? sn_obj_name(module, reg) : NULL;
+                // Name the cell after the source register the way RTL tools name inferred registers, so that
+                // equivalence checkers can match it by name.
+                if (reg_name && reg_name[0] && strlen(reg_name) < 400)
+                {
+                    unsigned suffix_index = 0;
+                    size_t base_length = width == 1 ? sn_ff_index_suffix(reg_name, &suffix_index) : 0;
+                    if (base_length && sn_ff_is_blasted_bit(module, index, reg_name, base_length))
+                        snprintf(name, sizeof(name), "%.*s_reg[%u]", (int)base_length, reg_name, suffix_index);
+                    else if (width == 1) snprintf(name, sizeof(name), "%s_reg", reg_name);
+                    else snprintf(name, sizeof(name), "%s_reg[%u]", reg_name, bit);
+                }
+                else
+                    snprintf(name, sizeof(name), "sn_ff_%u_%u", reg, bit);
                 sn_obj_id_t gate = sn_module_add_library_gate(module, chosen, pins, name, NULL);
                 // Proof correspondence only: logical source Q = cell IQ XOR
                 // phase. This survives SN round trips and combinational @put;
@@ -436,7 +494,13 @@ static inline bool sn_design_map_ff_options(sn_design_t* design, sn_module_id_t 
     }
 cleanup:
     if (reason && diagnostics)
-        fprintf(diagnostics, "Cannot map FF: module %u, register %u, bit %u: %s.\n", module_id, reg, bit, reason);
+        {
+        const sn_module_t* failed = module_id < design->modules.size ? sn_design_get_module_const(design, module_id) : NULL;
+        fprintf(diagnostics, "Cannot map FF: module %u (%s), register %u (%s), bit %u: %s.\n", module_id,
+                failed ? sn_name_get(&design->names, failed->name) : "?",
+                reg, failed && reg != SN_INVALID_ID && sn_obj_name_id(failed, reg) != SN_INVALID_ID ? sn_obj_name(failed, reg) : "?",
+                bit, reason);
+    }
     if (candidates)
         for (uint32_t cell = 0; cell < library->cell_count; ++cell)
             sn_seq_info_destroy(&candidates[cell]);
