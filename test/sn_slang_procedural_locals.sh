@@ -75,7 +75,22 @@ module unreachable_after_return (input logic [7:0] a, output logic [7:0] y);
 endmodule
 SV
 
-for top in local_struct_bit local_struct_array unreachable_after_return; do
+cat > elem_field_bit_write.sv <<'SV'
+module elem_field_bit_write (input logic [3:0] a, input logic [1:0] m, input logic [3:0] b,
+                             output logic [3:0] y, output logic [3:0] z);
+  typedef struct packed { logic [3:0] h; logic [3:0] w; } t_out;
+  t_out pipe [6:6];
+  assign pipe[6].w = b;
+  always_comb begin
+    pipe[6].h = '0;
+    pipe[6].h[m] = a[0];
+  end
+  assign y = pipe[6].h;
+  assign z = pipe[6].w;
+endmodule
+SV
+
+for top in local_struct_bit local_struct_array unreachable_after_return elem_field_bit_write; do
     "$SN" -o "$top.sn" "$top.sv" > "$top.log" 2>&1 || { cat "$top.log" >&2; fail "$top: sn failed"; }
     [ -s "$top.sn" ] || fail "$top: no output"
     grep -q "sn-slang: .*failed" "$top.log" && fail "$top: frontend reported a failure"
