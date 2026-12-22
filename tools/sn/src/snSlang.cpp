@@ -3088,9 +3088,12 @@ struct ModuleImporter
                     count = sn_module_add_operator(module, name == "$onehot" ? SN_EQ : SN_LE, 1, false, 2, fanins,
                                                    nullptr);
                 }
-                if (sn_obj_width(module, count) == result_bits && sn_obj_is_signed(module, count) == call->type->isSigned())
-                    return count;
-                return sn_module_add_operator(module, SN_CAST, result_bits, call->type->isSigned(), 1, &count, nullptr);
+                // Widen as unsigned first: casting straight to a signed type would sign-extend the count.
+                if (sn_obj_width(module, count) != result_bits)
+                    count = sn_module_add_operator(module, SN_CAST, result_bits, false, 1, &count, nullptr);
+                if (call->type->isSigned())
+                    count = sn_module_add_operator(module, SN_CAST, result_bits, true, 1, &count, nullptr);
+                return count;
             }
             if (!call->isSystemCall())
             {
@@ -11463,6 +11466,19 @@ struct ModuleImporter
                                                                        set_values.selected_values);
                         if (swapped_ok)
                         {
+                            // The set has priority but a register gives its reset priority, so reset only when
+                            // the reset event is active and the set event is not.
+                            auto active_high = [&](sn_obj_id_t signal, bool negedge) {
+                                return negedge ? sn_module_add_operator(module, SN_LOG_NOT, 1, false, 1, &signal, nullptr)
+                                               : signal;
+                            };
+                            sn_obj_id_t first = active_high(sequential.reset, sequential.flags & SN_REG_RESET_NEGEDGE);
+                            sn_obj_id_t second = active_high(sequential.set, sequential.flags & SN_REG_SET_NEGEDGE);
+                            sn_obj_id_t not_first = sn_module_add_operator(module, SN_LOG_NOT, 1, false, 1, &first, nullptr);
+                            sn_obj_id_t both[2] = {second, not_first};
+                            sequential.reset = sn_module_add_operator(module, SN_LOG_AND, 1, false, 2, both, nullptr);
+                            sequential.set = first;
+                            sequential.flags &= ~(SN_REG_RESET_NEGEDGE | SN_REG_SET_NEGEDGE);
                             ok = true;
                             set_first = true;
                         }
@@ -11513,8 +11529,8 @@ struct ModuleImporter
                     sn_obj_type_t reset_type = sn_obj_type(module, reset_value);
                     if (sequential.set_body)
                     {
-                        sn_reg_set_fanin(module, pair.out, SN_REG_RESET, set_first ? sequential.set : sequential.reset);
-                        sn_reg_set_fanin(module, pair.out, SN_REG_SET, set_first ? sequential.reset : sequential.set);
+                        sn_reg_set_fanin(module, pair.out, SN_REG_RESET, sequential.reset);
+                        sn_reg_set_fanin(module, pair.out, SN_REG_SET, sequential.set);
                         if (!set_first && reset_type != SN_CONST0)
                             sn_reg_set_fanin(module, pair.out, SN_REG_RESET_VALUE, reset_value);
                         sn_reg_set_flags(module, pair.out, sequential.flags | SN_REG_SET_ASYNC);
