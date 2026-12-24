@@ -200,6 +200,7 @@ static inline bool sn_design_map_cell_hierarchy_profile(sn_design_t* design, sn_
         options.mode = SN_BLAST_COMB;
         options.abstract_instances = true;
         options.opaque_sequential_gates = true;
+        options.opaque_multistate_gates = true;
         sn_blast_boundary_t boundary;
         sn_blast_boundary_init(&boundary);
         Mini_Aig_t* aig = sn_design_blast_hier_boundary_options(design, id, options, NULL, &boundary);
