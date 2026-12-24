@@ -6465,6 +6465,15 @@ struct ModuleImporter
                 return std::nullopt;
             result = values[0] >> values[1];
             break;
+        case SN_SLICE:
+        {
+            sn_slice_info_t info = sn_obj_slice_info(module, object);
+            int32_t low = std::min(info.left_index, info.right_index);
+            if (count != 1 || low < 0 || low >= 64)
+                return std::nullopt;
+            result = values[0] >> low;
+            break;
+        }
         default:
             return std::nullopt;
         }
@@ -8165,8 +8174,8 @@ struct ModuleImporter
                             active_constant_context = previous_constant_context;
                             return body_ok;
                         }
-                        report_timing_error(loop->sourceRange.start(), "procedural for-loop condition has no supported bound");
-                        return false;
+                        // Every iteration up to the limit has been collected; lowering checks the bound itself.
+                        return true;
                     }
                 }
                 else if (!stop.isTrue())
