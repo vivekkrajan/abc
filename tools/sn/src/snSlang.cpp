@@ -8318,6 +8318,7 @@ struct ModuleImporter
         }
         // A direct binding must never hide more specific bindings from another
         // process. Writes in the same process have already been coalesced.
+        std::vector<SelectedValue> overlapping_words;
         for (const SelectedValue& word : split_words)
         {
             SelectedValue outer{word.symbol, word.index};
@@ -8327,8 +8328,17 @@ struct ModuleImporter
                 std::fprintf(stderr, "sn-slang: whole and partial drivers overlap for '%.*s[%lld][%lld]'\n",
                              int(word.symbol->name.size()), word.symbol->name.data(),
                              static_cast<long long>(word.index), static_cast<long long>(word.bit));
-                return false;
+                if (!legacy)
+                    return false;
+                overlapping_words.push_back(word);
             }
+        }
+        // Legacy mode keeps the whole-word driver and stops treating the word as split.
+        for (const SelectedValue& word : overlapping_words)
+        {
+            std::fprintf(stderr, "sn-slang: warning: ignoring the partial drivers of '%.*s[%lld]' in favor of its whole driver\n",
+                         int(word.symbol->name.size()), word.symbol->name.data(), static_cast<long long>(word.index));
+            split_words.erase(word);
         }
 
         // A packed word can have independent writers for different slices. Complete
