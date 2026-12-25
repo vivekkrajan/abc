@@ -5875,13 +5875,13 @@ struct ModuleImporter
             if (it == sparse.end() || importer.preserve_state)
                 return false;
             const auto& access = it->second;
-            if (access.unsupported || !access.split_clocks || access.reads.empty())
-                return false;
-            if (legacy)
+            if (legacy && access.split_clocks)
             {
                 importer.warn_legacy_split_memory(*symbol);
                 return true;
             }
+            if (access.unsupported || !access.split_clocks || access.reads.empty())
+                return false;
             for (const auto& [index, word] : access.members)
                 if (word.bits != width(element) || whole_writers.contains(SelectedValue{symbol, index}))
                     return false;
