@@ -156,7 +156,7 @@ void Abc_FrameGiaInputMiniAig( Abc_Frame_t * pAbc, void * p )
     Gia_ManStopP( &pAbc->pGiaMiniAig );
     Vec_IntFreeP( &pAbc->vCopyMiniAig );
     pGia = Gia_ManFromMiniAig( (Mini_Aig_t *)p, &pAbc->vCopyMiniAig, 0 );
-    Abc_FrameUpdateGia( pAbc, pGia );
+    Abc_FrameUpdateGiaRead( pAbc, pGia );
     pAbc->pGiaMiniAig = Gia_ManDup( pGia );
 //    Gia_ManDelete( pGia );
 }
@@ -518,7 +518,7 @@ void Abc_FrameGiaInputMiniLut( Abc_Frame_t * pAbc, void * p )
     if ( pAbc == NULL )
         printf( "ABC framework is not initialized by calling Abc_Start()\n" );
     pGia = Gia_ManFromMiniLut( (Mini_Lut_t *)p, NULL );
-    Abc_FrameUpdateGia( pAbc, pGia );
+    Abc_FrameUpdateGiaRead( pAbc, pGia );
 //    Gia_ManDelete( pGia );
 }
 void Abc_FrameGiaInputMiniLut2( Abc_Frame_t * pAbc, void * p )

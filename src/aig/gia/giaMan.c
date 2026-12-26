@@ -87,6 +87,7 @@ void Gia_ManStop( Gia_Man_t * p )
     Vec_PtrFreeFree( p->vNamesIn );
     Vec_PtrFreeFree( p->vNamesOut );
     Vec_PtrFreeFree( p->vNamesNode );
+    Vec_StrFreeP( &p->vVlgPorts );
     Vec_IntFreeP( &p->vSwitching );
     Vec_IntFreeP( &p->vSuper );
     Vec_IntFreeP( &p->vStore );

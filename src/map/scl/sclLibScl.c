@@ -909,6 +909,8 @@ SC_Lib * Abc_SclMergeLibraries( SC_Lib * pLib1, SC_Lib * pLib2, int fUsePrefix )
         Vec_StrFree( vOut );
         return NULL;
     }
+    Mio_SeqCopy( &p->pSeq, pLib1->pSeq, fUsePrefix ? "L1_" : "" );
+    Mio_SeqCopy( &p->pSeq, pLib2->pSeq, fUsePrefix ? "L2_" : "" );
     p->pFileName = Abc_UtilStrsav( pLib1->pFileName );
     snprintf( Name, sizeof(Name), "merged_lib_size_%d", p->vCells.nSize );
     ABC_FREE( p->pName );

@@ -103,16 +103,159 @@ module top (input logic [7:0] d, output logic [7:0] q);
 endmodule
 SV
 
+cat > indexed.sv <<'SV'
+module top(input logic clk, input logic [2:0] d, output logic [2:0] q);
+  int n;
+  always_ff @(posedge clk) begin
+    n = 3;
+    for (int j = 1; j <= n; j++) q[j-1] <= d[j-1];
+  end
+endmodule
+SV
+cat > indexed_ref.sv <<'SV'
+module top(input logic clk, input logic [2:0] d, output logic [2:0] q);
+  always_ff @(posedge clk) q <= d;
+endmodule
+SV
+cat > stop.sv <<'SV'
+module top(input logic en, output logic [2:0] q);
+  always_comb begin
+    q = 0;
+    for (int j = 0; j < 3 && ((j == 0) ? en : 1); j++) q[j] = 1;
+  end
+endmodule
+SV
+cat > stop_ref.sv <<'SV'
+module top(input logic en, output logic [2:0] q);
+  assign q = {3{en}};
+endmodule
+SV
+cat > unknown.sv <<'SV'
+module top(input int n, output logic q);
+  always_comb begin
+    q = 0;
+    for (int i = 1; i <= n; i++) q = ~q;
+  end
+endmodule
+SV
+cat > stride.sv <<'SV'
+module top(input logic clk, input logic [2:0] n, input logic [7:0] d, output logic [7:0] q);
+  always_ff @(posedge clk) for (int i = 0; i < n; i += 2) q[i] <= d[i];
+endmodule
+SV
+
+# A function loop whose test folds at the first iteration and needs a local afterwards.
+cat > fn.sv <<'SV'
+module top(input logic [3:0] a, output logic [3:0] y);
+  function automatic logic [3:0] f(input logic [3:0] x);
+    int n;
+    n = 3;
+    f = 0;
+    for (int i = 0; i == 0 || i < n; i++) f = f + x;
+  endfunction
+  assign y = f(a);
+endmodule
+SV
+cat > fn_ref.sv <<'SV'
+module top(input logic [3:0] a, output logic [3:0] y);
+  assign y = a + a + a;
+endmodule
+SV
+# A loop that changes its own bound through a name the write analysis cannot resolve.
+cat > rewrite.sv <<'SV'
+module top(input logic [7:0] d, output logic [7:0] q);
+  int n;
+  always_comb begin
+    n = 6;
+    q = 0;
+    for (int j = 1; j <= n; j++) begin
+      q[j-1] = d[j-1];
+      top.n = 3;
+    end
+  end
+endmodule
+SV
+sed "s/top\.n = 3;/{>>{n}} = 32'd3;/" rewrite.sv > stream.sv
+cat > calls.sv <<'SV'
+module top(input logic [7:0] d, output logic [7:0] q);
+  int n;
+  function automatic logic inv(input logic x); return ~x; endfunction
+  always_comb begin
+    n = 5;
+    q = 0;
+    for (int j = 1; j <= $signed(n); j += 2) q[j] = inv(d[j]);
+  end
+endmodule
+SV
+sed 's/return ~x;/n = 1; return ~x;/' calls.sv > side_effect.sv
+cat > calls_ref.sv <<'SV'
+module top(input logic [7:0] d, output logic [7:0] q);
+  assign q = ~d & 8'h2a;
+endmodule
+SV
+# A target the write analysis cannot resolve blocks only the values it names.
+cat > unpack.sv <<'SV'
+module top(input logic [7:0] x, output logic [7:0] y);
+  typedef struct packed { logic [3:0] hi, lo; } pair_t;
+  function automatic logic [7:0] f(input logic [7:0] v);
+    int n;
+    logic [3:0] a, b;
+    pair_t p;
+    p = v;
+    n = 3;
+    f = 0;
+    for (int i = 0; i < n; i++) begin
+      {>>{a, b}} = v;
+      f = f + {4'b0, a} + {4'b0, b} + 8'(i);
+    end
+  endfunction
+  assign y = f(x);
+endmodule
+SV
+sed "s/{>>{a, b}} = v;/'{a, b} = p;/" unpack.sv > pattern.sv
+cat > unpack_ref.sv <<'SV'
+module top(input logic [7:0] x, output logic [7:0] y);
+  assign y = 8'd3 * ({4'b0, x[7:4]} + {4'b0, x[3:0]}) + 8'd3;
+endmodule
+SV
+# Diagnose the outer trip count before attempting to lower the inner loop.
+cat > runaway.sv <<'SV'
+module top(input int limit, output logic q);
+  int n, m;
+  always_comb begin
+    n = -1;
+    m = limit;
+    q = 0;
+    for (int j = 0; j != n; j++)
+      for (int k = 1; k <= m; k++) q = ~q;
+  end
+endmodule
+SV
+
 check() {
     for v in "$1" "$2"; do
-        "$SN" -c -V -M top -o "$v.sn" "$v.sv" > "$v.sn.log" 2>&1 || { cat "$v.sn.log"; fail "sn failed on $v.sv"; }
+        "$SN" $mode -V -M top -o "$v.sn" "$v.sv" > "$v.sn.log" 2>&1 || { cat "$v.sn.log"; fail "sn failed on $v.sv"; }
     done
     printf '@read -M top %s.sn\n@blast -f\n&w a.aig\n@read -M top %s.sn\n@blast -f\n&w b.aig\n&r a.aig\n&cec b.aig\n' "$1" "$2" > cec.abc
     "$ABC" -f cec.abc > cec.log 2>&1 || { cat cec.log; fail "abc failed on $1"; }
     grep -q 'Networks are equivalent' cec.log || { cat cec.log; fail "$1 differs from the reference"; }
 }
 
-check dut ref
-check seq seq_ref
-check sgn sgn_ref
+for mode in '' -c; do
+    check dut ref
+    check seq seq_ref
+    check sgn sgn_ref
+    check indexed indexed_ref
+    check stop stop_ref
+    check fn fn_ref
+    check calls calls_ref
+    check unpack unpack_ref
+    check pattern unpack_ref
+    for f in unknown stride rewrite stream side_effect; do
+        if "$SN" $mode -V -M top -o "$f.sn" "$f.sv" > "$f.log" 2>&1; then fail "accepted $f"; fi
+        grep -q 'no supported bound' "$f.log" || { cat "$f.log"; fail "wrong diagnostic for $f"; }
+    done
+done
+if "$SN" -V -M top -o runaway.sn runaway.sv > runaway.log 2>&1; then fail "accepted runaway loop"; fi
+grep -q 'exceeds the unrolling limit' runaway.log || { cat runaway.log; fail "did not check outer bound"; }
 echo "PASS"

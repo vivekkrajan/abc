@@ -1358,7 +1358,7 @@ int Abc_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
         Gia_ManStop( pNew );
         pNew = pTemp;
     }
-    Abc_FrameUpdateGia( pAbc, pNew );
+    Abc_FrameUpdateGiaRead( pAbc, pNew );
     return 0;
 usage:
     Abc_Print( -2, "usage: %%blast [-ORAM num] [-combpwqaydestrfnizvh]\n" );

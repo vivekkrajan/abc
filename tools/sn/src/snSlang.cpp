@@ -55,6 +55,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -6012,6 +6013,9 @@ struct ModuleImporter
     {
         std::unordered_set<const ValueSymbol*> assigned;
         bool has_call = false;
+        bool unresolved_target = false;
+        // The values named by targets this visitor cannot resolve. Any of them may be written.
+        std::unordered_set<const ValueSymbol*> unresolved;
 
         static const ValueSymbol* root_symbol(const Expression* expression)
         {
@@ -6038,6 +6042,13 @@ struct ModuleImporter
             else if (const auto* concat = lhs.as_if<ConcatenationExpression>())
                 for (const auto* operand : concat->operands())
                     mark_written(*operand);
+            else
+            {
+                unresolved_target = true;
+                lhs.visit(makeVisitor(
+                    [&](auto&, const NamedValueExpression& name) { unresolved.insert(&name.symbol); },
+                    [&](auto&, const HierarchicalValueExpression& name) { unresolved.insert(&name.symbol); }));
+            }
         }
 
         void handle(const AssignmentExpression& expression)
@@ -6269,191 +6280,6 @@ struct ModuleImporter
         };
         visit(visit, *stop);
         return count;
-    }
-
-    // Folds a cone of constants and simple operators (up to 64 bits) to its value, so loop bounds that depend on
-    // procedural locals with known values can be resolved during unrolling.
-    std::optional<uint64_t> fold_small_constant(sn_obj_id_t object, uint32_t depth = 0) const
-    {
-        if (object == SN_INVALID_ID || depth > 64)
-            return std::nullopt;
-        uint32_t bits = sn_obj_width(module, object);
-        if (!bits || bits > 64)
-            return std::nullopt;
-        uint64_t mask = bits == 64 ? ~uint64_t(0) : ((uint64_t(1) << bits) - 1);
-        auto extend = [&](sn_obj_id_t operand, uint64_t value) -> int64_t {
-            uint32_t operand_bits = sn_obj_width(module, operand);
-            if (sn_obj_is_signed(module, operand) && operand_bits < 64 && (value >> (operand_bits - 1)) & 1)
-                value |= ~uint64_t(0) << operand_bits;
-            return int64_t(value);
-        };
-        sn_obj_type_t type = sn_obj_type(module, object);
-        if (type == SN_CONST0)
-            return 0;
-        if (type == SN_CONST1)
-            return 1;
-        if (type == SN_CONST)
-        {
-            uint64_t value = sn_const_word(module, object, 0);
-            if (bits > 32)
-                value |= uint64_t(sn_const_word(module, object, 1)) << 32;
-            return value & mask;
-        }
-        uint32_t count = sn_obj_fanin_count(module, object);
-        std::vector<sn_obj_id_t> operands;
-        std::vector<uint64_t> values;
-        for (uint32_t i = 0; i < count; i++)
-        {
-            sn_obj_id_t operand = sn_obj_fanin(module, object, i);
-            if (type == SN_MUX && i > 0)
-            {
-                // Only the selected branch needs to be constant.
-                auto select = fold_small_constant(operands[0], depth + 1);
-                if (!select)
-                    return std::nullopt;
-                sn_obj_id_t chosen = sn_obj_fanin(module, object, *select ? 1 : count - 1);
-                auto value = fold_small_constant(chosen, depth + 1);
-                if (!value)
-                    return std::nullopt;
-                return uint64_t(extend(chosen, *value)) & mask;
-            }
-            auto value = fold_small_constant(operand, depth + 1);
-            if (!value)
-                return std::nullopt;
-            operands.push_back(operand);
-            values.push_back(*value);
-        }
-        if (type == SN_MUX)
-            return std::nullopt;
-        auto signed_operand = [&](size_t i) { return extend(operands[i], values[i]); };
-        auto unsigned_cmp = [&]() {
-            return !sn_obj_is_signed(module, operands[0]) || !sn_obj_is_signed(module, operands[1]);
-        };
-        auto compare = [&](auto less) -> uint64_t {
-            return unsigned_cmp() ? less(uint64_t(signed_operand(0)) & (sn_obj_width(module, operands[0]) >= 64
-                                                                              ? ~uint64_t(0)
-                                                                              : (uint64_t(1) << sn_obj_width(module, operands[0])) - 1),
-                                         uint64_t(signed_operand(1)) & (sn_obj_width(module, operands[1]) >= 64
-                                                                              ? ~uint64_t(0)
-                                                                              : (uint64_t(1) << sn_obj_width(module, operands[1])) - 1))
-                                  : less(signed_operand(0), signed_operand(1));
-        };
-        uint64_t result = 0;
-        switch (type)
-        {
-        case SN_CAST:
-        {
-            bool sign_extend = sn_obj_is_signed(module, object) && sn_obj_is_signed(module, operands[0]);
-            result = sign_extend ? uint64_t(signed_operand(0)) : values[0];
-            break;
-        }
-        case SN_BUF:
-            if (count != 1)
-                return std::nullopt;
-            result = values[0];
-            break;
-        case SN_POS:
-            result = uint64_t(signed_operand(0));
-            break;
-        case SN_NEG:
-            result = uint64_t(-signed_operand(0));
-            break;
-        case SN_BIT_NOT:
-            result = ~values[0];
-            break;
-        case SN_LOG_NOT:
-            result = values[0] == 0;
-            break;
-        case SN_ADD:
-        case SN_SUB:
-        case SN_MUL:
-        case SN_BIT_AND:
-        case SN_BIT_OR:
-        case SN_BIT_XOR:
-        case SN_LOG_AND:
-        case SN_LOG_OR:
-        {
-            if (count < 2)
-                return std::nullopt;
-            result = type == SN_LOG_AND || type == SN_LOG_OR ? uint64_t(values[0] != 0) : uint64_t(signed_operand(0));
-            for (uint32_t i = 1; i < count; i++)
-            {
-                uint64_t rhs = type == SN_LOG_AND || type == SN_LOG_OR ? uint64_t(values[i] != 0)
-                                                                        : uint64_t(signed_operand(i));
-                switch (type)
-                {
-                case SN_ADD: result += rhs; break;
-                case SN_SUB: result -= rhs; break;
-                case SN_MUL: result *= rhs; break;
-                case SN_BIT_AND:
-                case SN_LOG_AND: result &= rhs; break;
-                case SN_BIT_OR:
-                case SN_LOG_OR: result |= rhs; break;
-                default: result ^= rhs; break;
-                }
-            }
-            break;
-        }
-        case SN_EQ:
-        case SN_NE:
-            if (count != 2)
-                return std::nullopt;
-            result = compare([](auto a, auto b) { return a == b; });
-            if (type == SN_NE)
-                result = !result;
-            break;
-        case SN_LT:
-            result = count == 2 ? compare([](auto a, auto b) { return a < b; }) : 0;
-            break;
-        case SN_LE:
-            result = count == 2 ? compare([](auto a, auto b) { return a <= b; }) : 0;
-            break;
-        case SN_GT:
-            result = count == 2 ? compare([](auto a, auto b) { return a > b; }) : 0;
-            break;
-        case SN_GE:
-            result = count == 2 ? compare([](auto a, auto b) { return a >= b; }) : 0;
-            break;
-        case SN_DIV:
-        case SN_MOD:
-        {
-            if (count != 2 || !values[1])
-                return std::nullopt;
-            if (sn_obj_is_signed(module, operands[0]) && sn_obj_is_signed(module, operands[1]))
-            {
-                int64_t a = signed_operand(0), b = signed_operand(1);
-                if (b == -1)
-                    result = type == SN_DIV ? uint64_t(-a) : 0;
-                else
-                    result = uint64_t(type == SN_DIV ? a / b : a % b);
-            }
-            else
-                result = type == SN_DIV ? values[0] / values[1] : values[0] % values[1];
-            break;
-        }
-        case SN_SHL:
-            if (count != 2 || values[1] >= 64)
-                return std::nullopt;
-            result = values[0] << values[1];
-            break;
-        case SN_SHR:
-            if (count != 2 || values[1] >= 64)
-                return std::nullopt;
-            result = values[0] >> values[1];
-            break;
-        case SN_SLICE:
-        {
-            sn_slice_info_t info = sn_obj_slice_info(module, object);
-            int32_t low = std::min(info.left_index, info.right_index);
-            if (count != 1 || low < 0 || low >= 64)
-                return std::nullopt;
-            result = values[0] >> low;
-            break;
-        }
-        default:
-            return std::nullopt;
-        }
-        return result & mask;
     }
 
     bool prepare_memories()
@@ -8137,21 +7963,34 @@ struct ModuleImporter
                 {
                     if (!dynamic_iteration_limit && iteration == 0)
                         dynamic_iteration_limit = nonzero_loop_limit(*loop);
+                    if (!dynamic_iteration_limit)
+                    {
+                        // Only a procedural local can acquire a value during lowering.
+                        // Keep the original bound diagnostic for an input-only test.
+                        bool has_local = false;
+                        loop->stopExpr->visit(makeVisitor([&](auto&, const NamedValueExpression& name) {
+                            const auto* var = name.symbol.as_if<VariableSymbol>();
+                            if (!var || loop_context.findLocal(var))
+                                return;
+                            for (auto* ref = var->getFirstPortBackref(); ref; ref = ref->getNextBackreference())
+                                if (ref->port->direction == ArgumentDirection::In)
+                                    return;
+                            has_local = true;
+                        }));
+                        if (has_local)
+                        {
+                            // Hide the current index to discover all possible writes and branches.
+                            EvalFrameGuard frame(loop_context);
+                            for (const auto& binding : loop_constants.saved)
+                                active_loop_constants.erase(binding.first);
+                            return collect_sequential_targets(loop->body, targets, selected_targets, seen,
+                                                              selected_seen, require_nonblocking);
+                        }
+                    }
                     if (!dynamic_iteration_limit || iteration >= dynamic_iteration_limit)
                     {
-                        // The bound depends on procedural locals that only the lowering pass can fold. Collect the
-                        // targets of one representative iteration and leave the bound check to lowering.
-                        if (!dynamic_iteration_limit && iteration == 0)
-                        {
-                            EvalContext* previous_constant_context = active_constant_context;
-                            active_constant_context = &loop_context;
-                            bool body_ok = collect_sequential_targets(loop->body, targets, selected_targets, seen,
-                                                                      selected_seen, require_nonblocking);
-                            active_constant_context = previous_constant_context;
-                            return body_ok;
-                        }
-                        // Every iteration up to the limit has been collected; lowering checks the bound itself.
-                        return true;
+                        report_timing_error(loop->sourceRange.start(), "procedural for-loop condition has no supported bound");
+                        return false;
                     }
                 }
                 else if (!stop.isTrue())
@@ -10094,12 +9933,40 @@ struct ModuleImporter
         return merge_case_values(select, nullptr, branches, branches.front(), result);
     }
 
-    // These bindings belong to one function loop. The enclosing call and
+    // These bindings belong to one loop. The enclosing scope and
     // subsequent loops must see the current procedural values again.
     struct LoopLocals
     {
         EvalContext& context;
         std::vector<const ValueSymbol*> bound;
+
+        // Target discovery could not count this loop. Probe only the header, in
+        // isolation, before building a potentially unbounded amount of logic.
+        bool check_limit(const ForLoopStatement& loop, uint32_t iteration) const
+        {
+            if (bound.empty())
+                return true;
+            EvalContext probe(context.astCtx);
+            EvalFrameGuard frame(probe);
+            auto copy = makeVisitor([&](auto&, const NamedValueExpression& name) {
+                if (auto* value = context.findLocal(&name.symbol); value && !probe.findLocal(&name.symbol))
+                    probe.createLocal(&name.symbol, *value);
+            });
+            loop.stopExpr->visit(copy);
+            for (const auto* step : loop.steps)
+                step->visit(copy);
+            for (; iteration < 1000000; ++iteration)
+            {
+                auto stop = loop.stopExpr->eval(probe);
+                if (!stop || !stop.isInteger() || stop.integer().hasUnknown() || !stop.isTrue())
+                    return true; // Normal lowering diagnoses unsupported conditions and steps.
+                for (const auto* step : loop.steps)
+                    if (!step->eval(probe))
+                        return true;
+            }
+            std::fprintf(stderr, "sn-slang: procedural for loop exceeds the unrolling limit\n");
+            return false;
+        }
 
         ~LoopLocals()
         {
@@ -10108,9 +9975,56 @@ struct ModuleImporter
         }
     };
 
+    // Only calls with no output arguments and no writes outside the callee
+    // can be ignored when deciding whether a loop bound is invariant.
+    struct LoopCalls : ASTVisitor<LoopCalls, VisitFlags::Statements | VisitFlags::Expressions>
+    {
+        std::unordered_set<const SubroutineSymbol*> visited;
+        bool safe = true;
+
+        void handle(const CallExpression& call)
+        {
+            if (!safe || call.hasOutputArgs())
+            {
+                safe = false;
+                return;
+            }
+            if (call.isSystemCall())
+            {
+                auto name = call.getSubroutineName();
+                safe = name == "$signed" || name == "$unsigned" || name == "$clog2" || name == "$bits" ||
+                       name == "$countones" || name == "$onehot" || name == "$onehot0" || name == "$isunknown";
+            }
+            else
+            {
+                const auto* sub = std::get<0>(call.subroutine);
+                if (sub->flags != MethodFlags::None || sub->subroutineKind != SubroutineKind::Function)
+                    safe = false;
+                else if (visited.insert(sub).second)
+                {
+                    AssignedSymbols writes;
+                    sub->getBody().visit(writes);
+                    safe = !writes.unresolved_target;
+                    for (const auto* written : writes.assigned)
+                    {
+                        const Scope* scope = written->getParentScope();
+                        while (scope && &scope->asSymbol() != sub)
+                            scope = scope->asSymbol().getParentScope();
+                        if (!scope)
+                            safe = false;
+                    }
+                    if (safe && writes.has_call)
+                        sub->getBody().visit(*this);
+                }
+            }
+            if (safe)
+                visitDefault(call);
+        }
+    };
+
     /**Function*************************************************************
 
-      Synopsis    [Binds read-only automatic locals in a function loop test.]
+      Synopsis    [Binds known, read-only procedural values in a loop test.]
 
       Description [Let Slang evaluate the test with the declared widths and
                    signs. Do not freeze a value that a loop or call may update.]
@@ -10122,17 +10036,21 @@ struct ModuleImporter
         AssignedSymbols effects;
         loop.visit(effects);
         if (effects.has_call)
-            return;
+        {
+            LoopCalls calls;
+            loop.visit(calls);
+            if (!calls.safe)
+                return;
+        }
         loop.stopExpr->visit(makeVisitor([&](auto&, const NamedValueExpression& name) {
             const auto* variable = name.symbol.as_if<VariableSymbol>();
-            if (!variable || variable->lifetime != VariableLifetime::Automatic ||
-                !variable->getType().isIntegral() || locals.context.findLocal(variable) ||
-                effects.assigned.contains(variable))
+            if (!variable || !variable->getType().isIntegral() || locals.context.findLocal(variable) ||
+                effects.assigned.contains(variable) || effects.unresolved.contains(variable))
                 return;
             auto it = environment.values.find(variable);
             if (it == environment.values.end() || it->second == SN_INVALID_ID)
                 return;
-            auto value = known_integer(it->second);
+            auto value = known_integer(materialize_constant_slice(it->second));
             if (!value || value->getBitWidth() != variable->getType().getBitWidth())
                 return;
             value->setSigned(variable->getType().isSigned());
@@ -11059,13 +10977,27 @@ struct ModuleImporter
                 dynamic_iteration_limit = countdown_loop_limit(*loop).value_or(0);
 
             LoopLocals locals{loop_context, {}};
+            // Preserve the function-loop bindings even when the first test short-circuits.
             if (!dynamic_iteration_limit && active_return_value && loop->loopVars.size() == 1 &&
                 loop->loopVars.front()->getInitializer() &&
                 constant_integer(*loop->loopVars.front()->getInitializer()) == 0)
-                bind_loop_locals(*loop, environment, locals);
+            {
+                bind_loop_locals(*loop, *procedural_reads(environment), locals);
+                if (!locals.check_limit(*loop, 0))
+                    return false;
+            }
             for (uint32_t iteration = 0; iteration < 1000000; iteration++)
             {
                 ConstantValue stop = loop->stopExpr->eval(loop_context);
+                if (locals.bound.empty() && !dynamic_iteration_limit &&
+                    (!stop || !stop.isInteger() || stop.integer().hasUnknown()))
+                {
+                    bind_loop_locals(*loop, *procedural_reads(environment), locals);
+                    if (!locals.check_limit(*loop, iteration))
+                        return false;
+                    if (!locals.bound.empty())
+                        stop = loop->stopExpr->eval(loop_context);
+                }
                 if (running == SN_INVALID_ID && stop && stop.isInteger() && !stop.integer().hasUnknown())
                 {
                     if (!stop.isTrue())
@@ -11082,6 +11014,11 @@ struct ModuleImporter
                 {
                     if (!dynamic_iteration_limit && iteration == 0)
                         dynamic_iteration_limit = nonzero_loop_limit(*loop);
+                    if (!dynamic_iteration_limit || iteration >= dynamic_iteration_limit)
+                    {
+                        report_timing_error(loop->sourceRange.start(), "procedural for-loop condition has no supported bound");
+                        return false;
+                    }
                     EvalContext* previous_constant_context = active_constant_context;
                     active_constant_context = &loop_context;
                     active_procedural_values = procedural_reads(environment);
@@ -11093,37 +11030,6 @@ struct ModuleImporter
                         return false;
                     }
                     condition = normalize_condition(condition);
-                    // A bound computed from procedural locals folds to a constant once their values are known.
-                    sn_obj_type_t condition_type = sn_obj_type(module, condition);
-                    if (condition_type != SN_CONST0 && condition_type != SN_CONST1)
-                        if (auto folded = fold_small_constant(condition))
-                            condition_type = *folded ? SN_CONST1 : SN_CONST0;
-                    if (condition_type == SN_CONST0)
-                    {
-                        active_constant_context = previous_constant_context;
-                        return true;
-                    }
-                    if (condition_type == SN_CONST1)
-                    {
-                        bool body_ok = lower_guarded_statement(loop->body, environment);
-                        active_constant_context = previous_constant_context;
-                        if (!body_ok)
-                            return false;
-                        flow_guard.next_iteration();
-                        for (const Expression* step : loop->steps)
-                            if (!step->eval(loop_context))
-                            {
-                                std::fprintf(stderr, "sn-slang: unsupported procedural for-loop step\n");
-                                return false;
-                            }
-                        continue;
-                    }
-                    if (!dynamic_iteration_limit || iteration >= dynamic_iteration_limit)
-                    {
-                        active_constant_context = previous_constant_context;
-                        report_timing_error(loop->sourceRange.start(), "procedural for-loop condition has no supported bound");
-                        return false;
-                    }
                     // A false guard ends the entire loop, including when a later
                     // index would make the guard true again.
                     if (conjunct_limit)
@@ -13742,6 +13648,60 @@ static constexpr Flags sn_unused_code_flag()
         return Flags::IgnoreUninstantiatedModules;
 }
 
+/**Function*************************************************************
+
+  Synopsis    [Supplies optional two-state arithmetic models for missing modules.]
+
+  Description [Use ordinary RTL elaboration for port binding, parameter
+               specialization and width checks. Explicit source and library
+               definitions take precedence. Require explicit dimensions.]
+
+***********************************************************************/
+static void add_dw_models(driver::Driver& driver, std::set<std::string_view>& models)
+{
+    sn_slang_liberty::Scan scan;
+    for (const auto& tree : driver.syntaxTrees)
+        tree->root().visit(scan);
+    std::string source;
+    auto supply = [&](const char* name, const char* rtl) {
+        if (scan.definitions.contains(name) ||
+            std::none_of(scan.instances.begin(), scan.instances.end(),
+                         [name](auto* inst) { return inst->type.valueText() == name; }))
+            return;
+        source += rtl;
+        models.emplace(name);
+    };
+    supply("DW01_add", R"(
+module DW01_add #(parameter integer width) (
+    input wire [width-1:0] A, B, input wire CI, output wire [width-1:0] SUM, output wire CO);
+    if (width <= 0) $error("DW01_add requires positive width");
+    assign {CO, SUM} = {1'b0, A} + {1'b0, B} + CI;
+endmodule
+)");
+    supply("DW02_mult", R"(
+module DW02_mult #(parameter integer A_width, B_width) (
+    input wire [A_width-1:0] A, input wire [B_width-1:0] B, input wire TC,
+    output wire [A_width+B_width-1:0] PRODUCT);
+    if (A_width <= 0 || B_width <= 0) $error("DW02_mult requires positive widths");
+    wire signed [A_width:0] x = {TC & A[A_width-1], A};
+    wire signed [B_width:0] y = {TC & B[B_width-1], B};
+    assign PRODUCT = x * y;
+endmodule
+)");
+    supply("DW02_sum", R"(
+module DW02_sum #(parameter integer num_inputs, input_width) (
+    input wire [num_inputs*input_width-1:0] INPUT, output reg [input_width-1:0] SUM);
+    if (num_inputs <= 0 || input_width <= 0) $error("DW02_sum requires positive dimensions");
+    always @* begin
+        SUM = 0;
+        for (integer i = 0; i < num_inputs; i = i + 1)
+            SUM = SUM + INPUT[i*input_width +: input_width];
+    end
+endmodule
+)");
+    sn_slang_liberty::add_library_source(driver, source, "<SN arithmetic models>");
+}
+
 static sn_design_t* read_files_top(int file_count, const char* const* file_paths, const char* top_module,
                                    int define_count, const char* const* defines, int blackbox_count,
                                    const char* const* blackboxes, bool blackbox_empty_modules,
@@ -13757,7 +13717,7 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
                                    int library_map_count = 0, const char* const* library_maps = nullptr,
                                    bool systemverilog_all = false,
                                    int library_unit_count = 0, const char* const* library_units = nullptr,
-                                   bool legacy = false)
+                                   bool legacy = false, bool dw_models = false)
 {
     using clock = std::chrono::steady_clock;
     if (timing)
@@ -13927,6 +13887,9 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
         return nullptr;
     std::unique_ptr<sn_library_t, decltype(&sn_library_release)> library(parsed_library, sn_library_release);
 
+    std::set<std::string_view> supplied_models;
+    if (dw_models)
+        add_dw_models(driver, supplied_models);
     auto parse_end = clock::now();
 
     if (legacy)
@@ -13970,6 +13933,10 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
     for (const InstanceBodySymbol* body : bodies)
     {
         std::string_view name = body->getDefinition().name;
+        // Report once per reachable model, even with multiple specializations.
+        if (!supplied_models.empty() && supplied_models.erase(name) && !named_blackboxes.contains(std::string(name)))
+            std::fprintf(stderr, "sn-slang: -W provides a two-state arithmetic model for %.*s\n",
+                         int(name.size()), name.data());
         if (name.size() >= 5 && name.compare(0, 5, "__sn_") == 0)
         {
             std::fprintf(stderr,
@@ -14270,7 +14237,7 @@ extern "C" sn_design_t* sn_slang_read_files_top_options_timed(int file_count, co
                           options->library_source_count, options->library_sources, options->port_layout_file,
                           options->preserve_state, options->library_map_count, options->library_maps,
                           options->systemverilog_all, options->library_unit_count,
-                          options->library_units, options->legacy);
+                          options->library_units, options->legacy, options->dw_models);
 }
 
 extern "C" bool sn_slang_write_binary_files_top_options_timed(int file_count, const char* const* file_paths,
