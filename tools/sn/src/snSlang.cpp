@@ -13832,6 +13832,36 @@ static bool check_merged_ansi_ports(const InstanceBodySymbol& body)
     return true;
 }
 
+// -c -x accepts a module or package that several files define identically (for example pickled copies of one
+// source), but two different definitions of the same name stay an error because the winner would depend on file order.
+static bool check_duplicate_definitions(driver::Driver& driver)
+{
+    std::unordered_map<std::string, std::string> first;
+    bool ok = true;
+    for (const auto& tree : driver.syntaxTrees)
+    {
+        const auto& root = tree->root();
+        if (root.kind != syntax::SyntaxKind::CompilationUnit)
+            continue;
+        for (const auto* member : root.as<syntax::CompilationUnitSyntax>().members)
+        {
+            if (!member || !syntax::ModuleDeclarationSyntax::isKind(member->kind))
+                continue;
+            const auto& declaration = member->as<syntax::ModuleDeclarationSyntax>();
+            std::string name(declaration.header->name.valueText());
+            std::string text = declaration.toString();
+            auto [it, inserted] = first.emplace(name, text);
+            if (!inserted && it->second != text)
+            {
+                std::fprintf(stderr, "sn-slang: error: '%s' is defined differently in more than one file\n",
+                             name.c_str());
+                ok = false;
+            }
+        }
+    }
+    return ok;
+}
+
 static bool discover_body(const Compilation& compilation, const InstanceBodySymbol& candidate,
                           std::vector<const InstanceBodySymbol*>& postorder,
                           std::unordered_set<const InstanceBodySymbol*>& active,
@@ -14199,6 +14229,8 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
         // Legacy tools accept a hierarchical name in a constant expression; Slang rejects it.
         driver.options.compilationFlags.at(CompilationFlags::AllowHierarchicalConst) = true;
     }
+    if (approximate)
+        driver.options.warningOptions.emplace_back("no-duplicate-definition");
     // A default time scale avoids a compilation error when concatenated pickles mix modules with and without an
     // explicit `timescale directive. Timing controls are still interpreted by the normal SN timing-pattern code.
     driver.options.timeScale = "1ns/1ns";
@@ -14266,6 +14298,8 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
         if (!cache_gzip_source(driver.sourceManager, path))
             return nullptr;
     if (!driver.parseAllSources())
+        return nullptr;
+    if (approximate && !check_duplicate_definitions(driver))
         return nullptr;
     for (int i = 0; i < library_unit_count; i++)
         if (!add_library_unit(driver, library_units[i], legacy, unknown_policy == SN_SLANG_UNKNOWN_WARN_DROP))
