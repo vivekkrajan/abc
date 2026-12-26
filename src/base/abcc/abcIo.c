@@ -570,7 +570,7 @@ int Abc_CommandAbc9Read( Abc_Frame_t * pAbc, int argc, char ** argv )
     }
     if ( pAig == NULL )
         return 1;
-    Abc_FrameUpdateGia( pAbc, pAig );
+    Abc_FrameUpdateGiaRead( pAbc, pAig );
     return 0;
 
 usage:
@@ -646,7 +646,7 @@ int Abc_CommandAbc9ReadBlif( Abc_Frame_t * pAbc, int argc, char ** argv )
     fclose( pFile );
 
     pAig = Abc_NtkHieCecTest( FileName, fVerbose );
-    Abc_FrameUpdateGia( pAbc, pAig );
+    Abc_FrameUpdateGiaRead( pAbc, pAig );
     return 0;
 
 usage:
@@ -726,7 +726,7 @@ int Abc_CommandAbc9ReadCBlif( Abc_Frame_t * pAbc, int argc, char ** argv )
     fclose( pFile );
 
     pAig = Abc_NtkHieCecTest2( FileName, pModelName, fVerbose );
-    Abc_FrameUpdateGia( pAbc, pAig );
+    Abc_FrameUpdateGiaRead( pAbc, pAig );
     return 0;
 
 usage:
@@ -799,7 +799,7 @@ int Abc_CommandAbc9ReadStg( Abc_Frame_t * pAbc, int argc, char ** argv )
     fclose( pFile );
 
     pAig = Gia_ManStgRead( FileName, kHot, fVerbose );
-    Abc_FrameUpdateGia( pAbc, pAig );
+    Abc_FrameUpdateGiaRead( pAbc, pAig );
     return 0;
 
 usage:
@@ -876,7 +876,7 @@ int Abc_CommandAbc9ReadVer( Abc_Frame_t * pAbc, int argc, char ** argv )
     }
     pAig = Abc_NtkFlattenHierarchyGia( pNtk, NULL, fVerbose );
     Abc_NtkDelete( pNtk );
-    Abc_FrameUpdateGia( pAbc, pAig );
+    Abc_FrameUpdateGiaRead( pAbc, pAig );
     return 0;
 
 usage:
@@ -1020,6 +1020,11 @@ int Abc_CommandAbc9Get( Abc_Frame_t * pAbc, int argc, char ** argv )
         ABC_SWAP( Vec_Ptr_t *, pGia->vNamesIn,  pAbc->pGia->vNamesIn  );
         ABC_SWAP( Vec_Ptr_t *, pGia->vNamesOut, pAbc->pGia->vNamesOut );
     }
+    // take the packed Verilog ports of a network of read_verilog2 along (the AIG of another network does not inherit them)
+    if ( pAbc->pNtkCur->vVlgPorts )
+        pGia->vVlgPorts = Vec_StrDup( pAbc->pNtkCur->vVlgPorts );
+    else if ( pAbc->pGia )
+        Vec_StrFreeP( &pAbc->pGia->vVlgPorts );
     Abc_FrameUpdateGia( pAbc, pGia );
     return 0;
 
@@ -1198,6 +1203,10 @@ int Abc_CommandAbc9Put( Abc_Frame_t * pAbc, int argc, char ** argv )
     // decouple CI/CO with the same name
     if ( !Abc_NtkIsStrash(pNtk) && (pAbc->pGia->vNamesIn || pAbc->pGia->vNamesOut) )
         Abc_NtkRedirectCiCo( pNtk );
+
+    // return the packed Verilog ports that &get took from a network of read_verilog2 (write_verilog -b checks them against the names)
+    if ( pAbc->pGia->vVlgPorts && pNtk->vVlgPorts == NULL )
+        pNtk->vVlgPorts = Vec_StrDup( pAbc->pGia->vVlgPorts );
 
     // transfer timing information
     if ( pAbc->pGia->vInArrs || pAbc->pGia->vOutReqs )
@@ -1927,7 +1936,7 @@ int Abc_CommandAbc9LNetRead( Abc_Frame_t * pAbc, int argc, char ** argv )
             printf( "Cannot read network from file \"%s\".\n", argv[globalUtilOptind] );
             return 0;
         }
-        Abc_FrameUpdateGia( pAbc, pNew );
+        Abc_FrameUpdateGiaRead( pAbc, pNew );
     }
     return 0;
 

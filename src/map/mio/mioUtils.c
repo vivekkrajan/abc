@@ -58,6 +58,7 @@ void Mio_LibraryDelete( Mio_Library_t * pLib )
     // free the bindings of nodes to gates from this library for all networks
     Abc_FrameUnmapAllNetworks( Abc_FrameGetGlobalFrame() );
     // free the library
+    Mio_SeqFree( pLib->pSeq );
     ABC_FREE( pLib->pName );
     Mio_LibraryForEachGateSafe( pLib, pGate, pGate2 )
         Mio_GateDelete( pGate );
