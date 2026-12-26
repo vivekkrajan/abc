@@ -1134,6 +1134,8 @@ void Abc_SclInstallGenlib( void * pScl, float SlewInit, float Gain, int fUseAll,
     RetValue = Mio_UpdateGenlib2( vStr, vStr2, p->pName, 0 );
     Vec_StrFree( vStr );
     Vec_StrFree( vStr2 );
+    if ( RetValue )
+        Mio_SeqInstall( p->pSeq );
     if ( !RetValue )
         printf( "Reading library has filed.\n" );
     else if ( Gain != 0 )

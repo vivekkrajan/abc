@@ -32,6 +32,7 @@
 #include <assert.h>
 #include <math.h>
 #include "misc/vec/vec.h"
+#include "map/mio/mioSeq.h"
 
 ABC_NAMESPACE_HEADER_START
 
@@ -240,6 +241,7 @@ struct SC_Lib_
     Vec_Ptr_t      vCellClasses;   // NamedSet<SC_Cell>
     int *          pBins;          // hashing gateName -> gateId
     int            nBins;
+    Mio_SeqLib_t * pSeq;           // import-only state and tie cells
 };
 
 ////////////////////////////////////////////////////////////////////////
@@ -474,6 +476,7 @@ static inline void Abc_SclLibFree( SC_Lib * p )
     ABC_FREE( p->default_wire_load );
     ABC_FREE( p->default_wire_load_sel );
     ABC_FREE( p->pBins );
+    Mio_SeqFree( p->pSeq );
     ABC_FREE( p );
 }
 

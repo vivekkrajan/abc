@@ -901,6 +901,42 @@ SOURCE=.\src\base\ver\verParse.c
 SOURCE=.\src\base\ver\verStream.c
 # End Source File
 # End Group
+# Begin Group "vlg"
+
+# PROP Default_Filter ""
+# Begin Source File
+
+SOURCE=.\src\base\vlg\vlg.h
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\base\vlg\vlgElab.c
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\base\vlg\vlgExpr.c
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\base\vlg\vlgInt.h
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\base\vlg\vlgLex.c
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\base\vlg\vlgNtk.c
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\base\vlg\vlgParse.c
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\base\vlg\vlgWrite.c
+# End Source File
+# End Group
 # Begin Group "test"
 
 # PROP Default_Filter ""
@@ -1383,6 +1419,10 @@ SOURCE=.\src\base\sn\snNtk.h
 # Begin Source File
 
 SOURCE=.\src\base\sn\snOptArith.h
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\base\sn\snProfile.h
 # End Source File
 # Begin Source File
 
@@ -5111,6 +5151,14 @@ SOURCE=.\src\map\mio\mioParse.c
 # Begin Source File
 
 SOURCE=.\src\map\mio\mioRead.c
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\map\mio\mioSeq.c
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\map\mio\mioSeq.h
 # End Source File
 # Begin Source File
 

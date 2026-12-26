@@ -55,6 +55,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -928,6 +929,15 @@ struct ModuleImporter
         sn_obj_id_t object;
     };
 
+    struct InternalInout
+    {
+        size_t instance;
+        uint32_t slot;
+        const Type* type;
+        std::string_view port;
+        bool read; // the child reads the pin
+    };
+
     struct SequentialBlock
     {
         const ProceduralBlockSymbol* procedural;
@@ -957,6 +967,7 @@ struct ModuleImporter
     std::unordered_map<const ValueSymbol*, std::vector<const Expression*>> additional_value_assignments;
     std::unordered_map<const ValueSymbol*, std::vector<sn_obj_id_t>> additional_value_drivers;
     std::unordered_set<const ValueSymbol*> inout_symbols;
+    std::unordered_set<sn_obj_id_t> internal_inout_drivers;
     std::unordered_map<const ValueSymbol*, const Expression*> inout_assignments;
     std::unordered_map<const ValueSymbol*, sn_obj_id_t> inout_drivers;
     std::unordered_map<const ValueSymbol*, std::vector<PartialDriver>> inout_parts;
@@ -1009,6 +1020,7 @@ struct ModuleImporter
     std::unordered_map<const InstanceSymbol*, sn_obj_id_t> xmr_instances;
     std::unordered_map<const HierarchicalValueExpression*, sn_obj_id_t> xmr_placeholders;
     std::vector<PendingInstance> pending_insts;
+    std::vector<InternalInout> internal_inouts;
     bool preserve_state = false;
     std::unordered_set<std::string> warned_unknown_modules;
     const ProceduralValues* active_procedural_values = nullptr;
@@ -1542,20 +1554,6 @@ struct ModuleImporter
                sn_module_is_blackbox(sn_design_get_module_const(module->design, sn_inst_module_id(module, inst)));
     }
 
-    bool is_instance_output(sn_obj_id_t object) const
-    {
-        while (sn_obj_type(module, object) == SN_SLICE)
-            object = sn_obj_fanin(module, object, 0);
-        sn_obj_id_t inst = sn_obj_type(module, object) == SN_FAN ? sn_fan_owner(module, object) : object;
-        return sn_obj_type(module, inst) == SN_INST;
-    }
-
-    bool is_tri_net(const ValueSymbol& symbol) const
-    {
-        const auto* net = symbol.as_if<NetSymbol>();
-        return net && net->netType.netKind == NetType::Tri;
-    }
-
     sn_obj_id_t resolve_net_driver(const ValueSymbol& symbol, sn_obj_id_t first, sn_obj_id_t second)
     {
         if (sn_obj_same_typed_value(module, first, second))
@@ -1587,7 +1585,7 @@ struct ModuleImporter
         if (legacy && first_z_it == constant_z_masks.end() && second_z_it == constant_z_masks.end() &&
             ((is_macro_output(first) && is_macro_output(second)) ||
              (is_pad_input(first) && is_macro_output(second)) || (is_pad_input(second) && is_macro_output(first)) ||
-             (approximate && is_tri_net(symbol) && is_instance_output(first) && is_instance_output(second))))
+             (approximate && internal_inout_drivers.contains(first) && internal_inout_drivers.contains(second))))
         {
             // Analog or pad-like nets joined by opaque macros cannot be resolved logically.
             std::fprintf(stderr, "sn-slang: warning: approximating shared pad net '%.*s' with its first driver\n",
@@ -11801,17 +11799,13 @@ struct ModuleImporter
         };
         std::unordered_map<const ValueSymbol*, std::vector<Port>> ports;
         std::unordered_map<sn_obj_id_t, sn_obj_id_t> inverted_clocks;
-        for (const SequentialBlock& original_sequential : sequential_blocks)
+        for (const SequentialBlock& sequential : sequential_blocks)
         {
-            // The legacy set-first mapping rewrites the controls on a copy; the memory writers still identify
-            // the process by the address of the original block.
-            SequentialBlock sequential = original_sequential;
             const Statement* normal_statement = sequential.synchronous_body;
             if (!normal_statement)
                 return false;
             std::vector<const ValueSymbol*> unreset_targets;
             std::vector<SelectedValue> unreset_selected_targets;
-            bool set_first = false;
             if (sequential.reset != SN_INVALID_ID)
             {
                 if (!sequential.asynchronous_body)
@@ -11838,19 +11832,20 @@ struct ModuleImporter
                 if (!lower_reset_branch(*sequential.asynchronous_body, reset_values))
                     return false;
                 sn_obj_id_t reset_signal = sequential.reset;
+                sn_obj_id_t set_signal = sequential.set;
                 uint32_t reset_flags = sequential.flags;
                 bool separate_set = sequential.set_body != nullptr;
+                bool set_first = false;
                 if (separate_set)
                 {
                     // Keep independent edges for reset/set and asynchronous data loads.
                     ProceduralValues set_values;
                     if (!lower_reset_branch(*sequential.set_body, set_values))
                         return false;
-                    auto const_bits = [&](const auto& values, const auto& key, bool ones) {
-                        auto it = values.find(key);
-                        if (it == values.end())
+                    auto uniform = [&](sn_obj_id_t value, bool ones) {
+                        if (value == SN_INVALID_ID)
                             return false;
-                        auto value = materialize_constant_slice(it->second);
+                        value = materialize_constant_slice(value);
                         auto type = sn_obj_type(module, value);
                         if (ones ? (type != SN_CONST1 && type != SN_CONST) : (type != SN_CONST0 && type != SN_CONST))
                             return false;
@@ -11858,6 +11853,17 @@ struct ModuleImporter
                             if (sn_const_bit(module, value, bit) != ones)
                                 return false;
                         return true;
+                    };
+                    auto const_bits = [&](const auto& values, const auto& key, bool ones) {
+                        auto it = values.find(key);
+                        if (it == values.end())
+                            return false;
+                        // The materialized constant no longer carries the original X/Z masks.
+                        auto valid = constant_valid_masks.find(it->second);
+                        auto z = constant_z_masks.find(it->second);
+                        return (valid == constant_valid_masks.end() || uniform(valid->second, true)) &&
+                               (z == constant_z_masks.end() || uniform(z->second, false)) &&
+                               uniform(it->second, ones);
                     };
                     auto reset_set = [&](const auto& key, const auto& low, const auto& high) {
                         return low.contains(key) && const_bits(high, key, true);
@@ -11870,6 +11876,11 @@ struct ModuleImporter
                         ok = ok && reset_set(target, reset_values.values, set_values.values);
                     for (const auto& target : sequential.selected_targets)
                         ok = ok && reset_set(target, reset_values.selected_values, set_values.selected_values);
+                    auto active = [&](sn_obj_id_t signal, uint32_t negedge) {
+                        return (reset_flags & negedge)
+                            ? sn_module_add_operator(module, SN_LOG_NOT, 1, false, 1, &signal, nullptr)
+                            : signal;
+                    };
                     if (!ok && legacy)
                     {
                         // Only combine two known, identical constant actions on every target.
@@ -11903,11 +11914,6 @@ struct ModuleImporter
                             ok = ok && same_constant(target, reset_values.selected_values, set_values.selected_values);
                         if (ok)
                         {
-                            auto active = [&](sn_obj_id_t signal, uint32_t negedge) {
-                                return (reset_flags & negedge)
-                                    ? sn_module_add_operator(module, SN_LOG_NOT, 1, false, 1, &signal, nullptr)
-                                    : signal;
-                            };
                             sn_obj_id_t controls[2] = {active(sequential.reset, SN_REG_RESET_NEGEDGE),
                                                        active(sequential.set, SN_REG_SET_NEGEDGE)};
                             reset_signal = sn_module_add_operator(module, SN_LOG_OR, 1, false, 2, controls, nullptr);
@@ -11930,17 +11936,11 @@ struct ModuleImporter
                             // "if (set) q <= '1; else if (rst) q <= '0;": give the set priority by resetting only
                             // while the set is inactive. A register cannot reproduce the source when the set
                             // releases while the reset stays asserted: the source holds, the register resets.
-                            auto active_high = [&](sn_obj_id_t signal, bool negedge) {
-                                return negedge ? sn_module_add_operator(module, SN_LOG_NOT, 1, false, 1, &signal, nullptr)
-                                               : signal;
-                            };
-                            sn_obj_id_t first = active_high(sequential.reset, sequential.flags & SN_REG_RESET_NEGEDGE);
-                            sn_obj_id_t second = active_high(sequential.set, sequential.flags & SN_REG_SET_NEGEDGE);
-                            sn_obj_id_t not_first = sn_module_add_operator(module, SN_LOG_NOT, 1, false, 1, &first, nullptr);
-                            sn_obj_id_t both[2] = {second, not_first};
-                            sequential.reset = sn_module_add_operator(module, SN_LOG_AND, 1, false, 2, both, nullptr);
-                            sequential.set = first;
-                            sequential.flags &= ~(SN_REG_RESET_NEGEDGE | SN_REG_SET_NEGEDGE);
+                            set_signal = active(sequential.reset, SN_REG_RESET_NEGEDGE);
+                            sn_obj_id_t inactive = sn_module_add_operator(module, SN_LOG_NOT, 1, false, 1, &set_signal, nullptr);
+                            sn_obj_id_t both[2] = {active(sequential.set, SN_REG_SET_NEGEDGE), inactive};
+                            reset_signal = sn_module_add_operator(module, SN_LOG_AND, 1, false, 2, both, nullptr);
+                            reset_flags &= ~(SN_REG_RESET_NEGEDGE | SN_REG_SET_NEGEDGE);
                             ok = true;
                             set_first = true;
                             std::fprintf(stderr,
@@ -11960,7 +11960,7 @@ struct ModuleImporter
                     if (separate_set)
                     {
                         sn_reg_set_fanin(module, pair.out, SN_REG_RESET, reset_signal);
-                        sn_reg_set_fanin(module, pair.out, SN_REG_SET, sequential.set);
+                        sn_reg_set_fanin(module, pair.out, SN_REG_SET, set_signal);
                         if (!set_first && reset_type != SN_CONST0)
                             sn_reg_set_fanin(module, pair.out, SN_REG_RESET_VALUE, reset_value);
                         sn_reg_set_flags(module, pair.out, reset_flags | SN_REG_SET_ASYNC);
@@ -12151,7 +12151,7 @@ struct ModuleImporter
                 clock = it->second;
             }
             for (const MemoryWrite& write : writes)
-                ports[write.memory].push_back({write, clock, &original_sequential});
+                ports[write.memory].push_back({write, clock, &sequential});
         }
 
         // Across processes there is no source priority. Only disjoint fields
@@ -12317,6 +12317,7 @@ struct ModuleImporter
             const Expression* expression;
             uint32_t index;
             uint32_t inout_slot;
+            std::string_view port;
         };
         std::vector<InstanceOutput> outputs;
         struct InterfaceOutput
@@ -12366,7 +12367,8 @@ struct ModuleImporter
                 if (expression)
                     outputs.push_back({expression, cell == SN_LIB_NONE ? output_index :
                                        cell_pin_index(cell, *port, output_index),
-                                       port->direction == ArgumentDirection::InOut ? input_count - 1 : SN_INVALID_ID});
+                                       port->direction == ArgumentDirection::InOut ? input_count - 1 : SN_INVALID_ID,
+                                       port->name});
                 else if (port->direction == ArgumentDirection::InOut && cell == SN_LIB_NONE &&
                          output_index < child_output_count)
                 {
@@ -12475,7 +12477,7 @@ struct ModuleImporter
                     sn_module_add_attribute_record(module, object, "sn_state_name", logical_name.c_str());
                 }
             }
-        for (auto [expression, index, inout_slot] : outputs)
+        for (auto [expression, index, inout_slot, port_name] : outputs)
         {
             if (index >= child_output_count)
             {
@@ -12503,8 +12505,15 @@ struct ModuleImporter
             sn_obj_id_t value = sn_owner_output(module, object, index);
             uint32_t target_width = width(*expression->type);
             const ValueSymbol* root = AssignedSymbols::root_symbol(expression);
+            bool internal_net = false;
             if (inout_slot != SN_INVALID_ID && !inout_symbols.contains(root))
             {
+                // Only actual inout pins qualify. An implicit wire has the same resolution as tri.
+                const auto* net = root ? root->as_if<NetSymbol>() : nullptr;
+                internal_net = approximate && net &&
+                               (net->netType.netKind == NetType::Tri || net->netType.netKind == NetType::Wire) &&
+                               !net->getFirstPortBackref() && expression->as_if<NamedValueExpression>() &&
+                               target_width == sn_obj_width(module, value);
                 // Preserve ordinary lvalue binding for output-only RTL and
                 // opaque macros. Never lose a pad hidden in a concatenation.
                 const sn_module_t* child = sn_design_get_module_const(module->design, module_it->second);
@@ -12514,19 +12523,23 @@ struct ModuleImporter
                         if (auto value = symbol.as_if<ValueSymbol>(); value && inout_symbols.contains(value))
                             touches_inout = true;
                     });
-                if (!touches_inout && sn_module_output_only_inout(child, inout_slot))
+                if (internal_net && !sn_module_is_blackbox(child))
+                {
+                    // Resolve even a sole reader. Output-only pins also need the feedback check.
+                    bool read = !sn_module_output_only_inout(child, inout_slot);
+                    internal_inouts.push_back({pending_insts.size(), inout_slot, expression->type, port_name, read});
+                    if (read)
+                        std::fprintf(stderr, "sn-slang: warning: approximating inout pin of '%s' on internal net '%.*s'\n",
+                                     name.c_str(), int(net->name.size()), net->name.data());
+                    inout_slot = SN_INVALID_ID;
+                }
+                else if (!touches_inout && sn_module_output_only_inout(child, inout_slot))
                     inout_slot = SN_INVALID_ID;
                 else if (!touches_inout && sn_module_is_blackbox(child) && (legacy || lib_cell == SN_LIB_NONE))
                 {
                     if (lib_cell != SN_LIB_NONE)
                         std::fprintf(stderr, "sn-slang: warning: approximating inout pin of pad '%s' as an output "
                                              "outside a parent inout port\n", name.c_str());
-                    inout_slot = SN_INVALID_ID;
-                }
-                else if (!touches_inout && approximate)
-                {
-                    std::fprintf(stderr, "sn-slang: warning: approximating inout pin of '%s' as an output outside a "
-                                         "parent inout port; the instance reads the pin as zero\n", name.c_str());
                     inout_slot = SN_INVALID_ID;
                 }
             }
@@ -12600,6 +12613,8 @@ struct ModuleImporter
             if (target_width && expression->type->isSigned() != sn_obj_is_signed(module, value))
                 value = sn_module_add_operator(module, SN_CAST, target_width, expression->type->isSigned(),
                                                 1, &value, nullptr);
+            if (internal_net)
+                internal_inout_drivers.insert(value);
             // A one-way output cannot share a selected pad bus.
             if (root && inout_symbols.contains(root))
             {
@@ -12928,11 +12943,19 @@ struct ModuleImporter
             return true;
         };
 
+        // Preserve ordinary inputs first. The optional reads were recorded in instance and port order.
+        auto next_inout = internal_inouts.begin();
         for (size_t index = 0; index < inst_count; index++)
         {
             const PendingInstance& pending = pending_insts[index];
             uint32_t input_index = 0;
             auto classify_input = [&](sn_obj_id_t input, std::string_view port_name) {
+                if (next_inout != internal_inouts.end() && next_inout->instance == index && next_inout->slot == input_index)
+                {
+                    ++next_inout;
+                    ++input_index;
+                    return;
+                }
                 const uint64_t* dependencies =
                     &direct_dependencies[(size_t(input_offsets[index]) + input_index) * word_count];
                 if (!add_dependencies(index, dependencies))
@@ -12970,6 +12993,30 @@ struct ModuleImporter
                 classify_input(input, port->name);
             }
             assert(input_index == sn_obj_fanin_count(module, pending.object));
+        }
+        assert(next_inout == internal_inouts.end());
+        for (const auto& pin : internal_inouts)
+        {
+            // Read the resolved driver unless the net carries this instance's own drive.
+            size_t offset = size_t(input_offsets[pin.instance]) + pin.slot;
+            const uint64_t* dependencies = &direct_dependencies[offset * word_count];
+            if (add_dependencies(pin.instance, dependencies))
+                continue;
+            const auto& pending = pending_insts[pin.instance];
+            if (!(dependencies[pin.instance / 64] >> (pin.instance % 64) & 1))
+            {
+                // A path back through another instance is cut like any other instance input.
+                sn_obj_id_t input = sn_obj_fanin(module, pending.object, pin.slot);
+                sn_obj_connect(module, pending.object, pin.slot, cut_inst_cycle(pending.object, input, pin.port));
+                continue;
+            }
+            sn_obj_id_t zero = lower_zero(*pin.type);
+            if (zero == SN_INVALID_ID)
+                return false;
+            sn_obj_connect(module, pending.object, pin.slot, zero);
+            if (pin.read)
+                std::fprintf(stderr, "sn-slang: warning: inout pin '%.*s' of '%s' reads zero instead of its own drive\n",
+                             int(pin.port.size()), pin.port.data(), pending.symbol->getHierarchicalPath().c_str());
         }
         if (has_inst_combinational_cycle())
         {
@@ -13583,6 +13630,60 @@ static constexpr Flags sn_unused_code_flag()
         return Flags::IgnoreUninstantiatedModules;
 }
 
+/**Function*************************************************************
+
+  Synopsis    [Supplies optional two-state arithmetic models for missing modules.]
+
+  Description [Use ordinary RTL elaboration for port binding, parameter
+               specialization and width checks. Explicit source and library
+               definitions take precedence. Require explicit dimensions.]
+
+***********************************************************************/
+static void add_dw_models(driver::Driver& driver, std::set<std::string_view>& models)
+{
+    sn_slang_liberty::Scan scan;
+    for (const auto& tree : driver.syntaxTrees)
+        tree->root().visit(scan);
+    std::string source;
+    auto supply = [&](const char* name, const char* rtl) {
+        if (scan.definitions.contains(name) ||
+            std::none_of(scan.instances.begin(), scan.instances.end(),
+                         [name](auto* inst) { return inst->type.valueText() == name; }))
+            return;
+        source += rtl;
+        models.emplace(name);
+    };
+    supply("DW01_add", R"(
+module DW01_add #(parameter integer width) (
+    input wire [width-1:0] A, B, input wire CI, output wire [width-1:0] SUM, output wire CO);
+    if (width <= 0) $error("DW01_add requires positive width");
+    assign {CO, SUM} = {1'b0, A} + {1'b0, B} + CI;
+endmodule
+)");
+    supply("DW02_mult", R"(
+module DW02_mult #(parameter integer A_width, B_width) (
+    input wire [A_width-1:0] A, input wire [B_width-1:0] B, input wire TC,
+    output wire [A_width+B_width-1:0] PRODUCT);
+    if (A_width <= 0 || B_width <= 0) $error("DW02_mult requires positive widths");
+    wire signed [A_width:0] x = {TC & A[A_width-1], A};
+    wire signed [B_width:0] y = {TC & B[B_width-1], B};
+    assign PRODUCT = x * y;
+endmodule
+)");
+    supply("DW02_sum", R"(
+module DW02_sum #(parameter integer num_inputs, input_width) (
+    input wire [num_inputs*input_width-1:0] INPUT, output reg [input_width-1:0] SUM);
+    if (num_inputs <= 0 || input_width <= 0) $error("DW02_sum requires positive dimensions");
+    always @* begin
+        SUM = 0;
+        for (integer i = 0; i < num_inputs; i = i + 1)
+            SUM = SUM + INPUT[i*input_width +: input_width];
+    end
+endmodule
+)");
+    sn_slang_liberty::add_library_source(driver, source, "<SN arithmetic models>");
+}
+
 static sn_design_t* read_files_top(int file_count, const char* const* file_paths, const char* top_module,
                                    int define_count, const char* const* defines, int blackbox_count,
                                    const char* const* blackboxes, bool blackbox_empty_modules,
@@ -13598,7 +13699,7 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
                                    int library_map_count = 0, const char* const* library_maps = nullptr,
                                    bool systemverilog_all = false,
                                    int library_unit_count = 0, const char* const* library_units = nullptr,
-                                   bool legacy = false, bool approximate = false)
+                                   bool legacy = false, bool dw_models = false, bool approximate = false)
 {
     using clock = std::chrono::steady_clock;
     if (timing)
@@ -13768,6 +13869,9 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
         return nullptr;
     std::unique_ptr<sn_library_t, decltype(&sn_library_release)> library(parsed_library, sn_library_release);
 
+    std::set<std::string_view> supplied_models;
+    if (dw_models)
+        add_dw_models(driver, supplied_models);
     auto parse_end = clock::now();
 
     if (legacy)
@@ -13811,6 +13915,10 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
     for (const InstanceBodySymbol* body : bodies)
     {
         std::string_view name = body->getDefinition().name;
+        // Report once per reachable model, even with multiple specializations.
+        if (!supplied_models.empty() && supplied_models.erase(name) && !named_blackboxes.contains(std::string(name)))
+            std::fprintf(stderr, "sn-slang: -W provides a two-state arithmetic model for %.*s\n",
+                         int(name.size()), name.data());
         if (name.size() >= 5 && name.compare(0, 5, "__sn_") == 0)
         {
             std::fprintf(stderr,
@@ -14103,6 +14211,11 @@ extern "C" sn_design_t* sn_slang_read_files_top_options_timed(int file_count, co
 {
     const sn_slang_options_t empty = {};
     options = options ? options : &empty;
+    if (options->approximate && !options->legacy)
+    {
+        std::fprintf(stderr, "sn-slang: approximate import requires legacy mode\n");
+        return nullptr;
+    }
     return read_files_top(file_count, file_paths, top_module, options->define_count, options->defines,
                           options->blackbox_count, options->blackboxes, options->blackbox_empty_modules,
                           options->memories_from_attributes_only, options->preserve_metadata,
@@ -14112,7 +14225,7 @@ extern "C" sn_design_t* sn_slang_read_files_top_options_timed(int file_count, co
                           options->library_source_count, options->library_sources, options->port_layout_file,
                           options->preserve_state, options->library_map_count, options->library_maps,
                           options->systemverilog_all, options->library_unit_count,
-                          options->library_units, options->legacy, options->approximate);
+                          options->library_units, options->legacy, options->dw_models, options->approximate);
 }
 
 extern "C" bool sn_slang_write_binary_files_top_options_timed(int file_count, const char* const* file_paths,

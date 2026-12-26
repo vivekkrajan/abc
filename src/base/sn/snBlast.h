@@ -62,6 +62,15 @@ static inline bool sn_blast_mode_has_transition(sn_blast_mode_t mode)
 typedef struct sn_blast_ctx_t sn_blast_ctx_t;
 typedef int* (*sn_blast_special_eval_fn)(sn_blast_ctx_t* ctx, sn_obj_id_t object);
 
+// Diagnostic for a single evaluated shift. 1..3 encode the number of
+// controlling literals in the selected table, not the amount word width.
+enum
+{
+    SN_SHIFT_NONE, SN_SHIFT_ONE, SN_SHIFT_TWO, SN_SHIFT_THREE,
+    SN_SHIFT_NO_CUT, SN_SHIFT_LIMIT, SN_SHIFT_FEW, SN_SHIFT_FIXED,
+    SN_SHIFT_SMALL, SN_SHIFT_WIDE, SN_SHIFT_VARIABLE, SN_SHIFT_COUNT
+};
+
 typedef struct sn_blast_options_t
 {
     sn_blast_mul_mode_t mul_mode;
@@ -115,13 +124,14 @@ typedef struct sn_blast_options_t
     int (*port_constant)(void*, const sn_module_t*, sn_obj_id_t, uint32_t);
     void* port_context;
     bool narrow_shifts; // An observer of complete words needs every bit in both @blast2 passes.
+    uint8_t* shift_results; // Optional per-object array for single-master characterization.
 } sn_blast_options_t;
 
 static inline sn_blast_options_t sn_blast_default_options(void)
 {
     sn_blast_options_t options = {SN_BLAST_MUL_BAUGH_WOOLEY, false, true, true, true, true, true, false, true,
                                   SN_BLAST_COMB, false, false, false, false, false, NULL, NULL, NULL, NULL, NULL,
-                                  NULL, NULL, false, false, false, NULL, NULL, NULL, NULL, true};
+                                  NULL, NULL, false, false, false, NULL, NULL, NULL, NULL, true, NULL};
     return options;
 }
 
@@ -182,6 +192,7 @@ typedef struct sn_blast_target_t
     int (*hash_and)(sn_blast_ctx_t*, int, int);
     int (*append_co)(void*, int);
     struct sn_blast_cache_t* cache;
+    bool (*and_inputs)(void*, int, int*); // Optional inspection of committed ANDs.
 } sn_blast_target_t;
 
 typedef struct sn_blast_hash_t
@@ -1656,11 +1667,13 @@ static inline int* sn_blast_shift(sn_blast_ctx_t* ctx, sn_obj_id_t object, bool 
     const int* amount = sn_blast_eval(ctx, amount_id);
     int extension = sn_obj_is_signed(m, value_id) ? data[value_width - 1] : 0;
     int fill = arithmetic && !left ? extension : 0;
+    uint8_t* result_code = ctx->options.shift_results ? ctx->options.shift_results + object : NULL;
     if (!ctx->options.simple_aig)
     {
         uint32_t distance = sn_blast_shift_distance(amount, amount_width, work_width);
         if (distance != UINT32_MAX)
         {
+            if (result_code) *result_code = SN_SHIFT_FIXED;
             int* result = sn_blast_alloc_bits(width);
             for (uint32_t i = 0; i < width; ++i)
             {
@@ -1679,6 +1692,17 @@ static inline int* sn_blast_shift(sn_blast_ctx_t* ctx, sn_obj_id_t object, bool 
         useful_stages++;
     uint32_t stage_count = amount_width < useful_stages ? amount_width : useful_stages;
     const sn_shift_use_t* use = sn_blast_shift_use(ctx, object);
+    // The timing reference and partial-word path also use the exact table.
+    // Raw extraction must preserve the original sequence of barrel stages.
+    if (!ctx->options.simple_aig && work_width >= 64 && amount_width <= 64 &&
+        sn_blast_known(current, work_width))
+    {
+        int* table = sn_blast_shift_table(ctx, current, work_width, amount, amount_width, width, use, left, fill,
+                                           result_code);
+        if (table) { free(current); return table; }
+    }
+    else if (result_code)
+        *result_code = work_width < 64 ? SN_SHIFT_SMALL : amount_width > 64 ? SN_SHIFT_WIDE : SN_SHIFT_VARIABLE;
     if (use && use->count < work_width)
     {
         int overshift = amount_width > useful_stages ?

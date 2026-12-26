@@ -253,6 +253,8 @@ int Mio_LibraryReadInternal( Mio_Library_t * pLib, char * pBuffer, int fExtended
                 if ( strcmp( pToken, MIO_STRING_LATCH ) == 0 )
                 {
                     pToken = Abc_UtilStrtok( NULL, " \t\r\n", &pSave );
+                    if ( pToken )
+                        Mio_SeqReadGenlib( pLib, pToken, pSave, tExcludeGate );
                     printf( "Skipping latch \"%s\"...\n", pToken ? pToken : "<missing name>" );
                     continue;
                 }

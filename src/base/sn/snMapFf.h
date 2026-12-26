@@ -23,6 +23,7 @@
 
 #include "snBoundary.h"
 #include "snSeq.h"
+#include "snProfile.h"
 
 ABC_NAMESPACE_HEADER_START
 
@@ -31,6 +32,22 @@ typedef struct sn_ff_map_stats_t
     size_t modules, registers, bits, latches, clock_inversions, inactive_ties;
     size_t discarded_init_bits, exclusive_bits, async_load_bits;
 } sn_ff_map_stats_t;
+
+typedef struct sn_ff_map_profile_t
+{
+    // The caller supplies a nanosecond timer. Standalone SN needs no ABC clock.
+    int64_t (*now)(void);
+    int64_t stamp, library, candidates, traversal, construct, reconnect, compact, replace, slowest;
+    sn_module_id_t slowest_module;
+    sn_profile_t* monitor;
+} sn_ff_map_profile_t;
+
+static inline int64_t sn_ff_map_elapsed(sn_ff_map_profile_t* profile)
+{
+    int64_t before = profile->stamp;
+    profile->stamp = profile->now();
+    return profile->stamp - before;
+}
 
 static inline sn_obj_id_t sn_ff_invert(sn_module_t* module, sn_obj_id_t input,
                                       sn_obj_id_t* cache, size_t cache_size)
@@ -164,9 +181,10 @@ static inline sn_obj_id_t sn_ff_latch_data(sn_module_t* module, sn_obj_id_t data
 // transaction and must discard it on any failure. Definitions are visited once
 // and replaced at stable IDs; repeated instances remain shared. Discarding
 // initialization is an explicit physical-evaluation relaxation, not equivalence preserving.
-static inline bool sn_design_map_ff_internal(sn_design_t* design, sn_module_id_t root, const uint8_t* target_cells,
-                                             bool discard_init, bool assume_exclusive, bool allow_async_load,
-                                             sn_ff_map_stats_t* stats, FILE* diagnostics)
+static inline bool sn_design_map_ff_profile(sn_design_t* design, sn_module_id_t root, const uint8_t* target_cells,
+                                            bool discard_init, bool assume_exclusive, bool allow_async_load,
+                                            sn_ff_map_stats_t* stats, FILE* diagnostics,
+                                            sn_ff_map_profile_t* profile)
 {
     sn_library_t* library = design->library;
     sn_seq_info_t* candidates = NULL;
@@ -184,6 +202,8 @@ static inline bool sn_design_map_ff_internal(sn_design_t* design, sn_module_id_t
     sn_obj_id_t reg = SN_INVALID_ID;
     uint32_t bit = 0;
     size_t module_count = design->modules.size;
+    int64_t start = 0;
+    if (profile) profile->stamp = profile->now();
     memset(stats, 0, sizeof(*stats));
     sn_vec_init(&pending);
     if (!library || !target_cells || !sn_library_compile(library))
@@ -191,6 +211,7 @@ static inline bool sn_design_map_ff_internal(sn_design_t* design, sn_module_id_t
         reason = "no checked mapping-target library";
         goto cleanup;
     }
+    if (profile) profile->library = sn_ff_map_elapsed(profile);
     candidates = (sn_seq_info_t*)calloc(library->cell_count, sizeof(*candidates));
     reachable = (uint8_t*)calloc(module_count, 1);
     if (!candidates || !reachable)
@@ -224,6 +245,7 @@ static inline bool sn_design_map_ff_internal(sn_design_t* design, sn_module_id_t
             best[info->latch][need] = cell;
         }
     }
+    if (profile) profile->candidates = sn_ff_map_elapsed(profile);
     *sn_vec_push(sn_module_id_t, &pending) = root;
     while (pending.size)
     {
@@ -238,13 +260,17 @@ static inline bool sn_design_map_ff_internal(sn_design_t* design, sn_module_id_t
             *sn_vec_push(sn_module_id_t, &pending) = sn_inst_module_id(module,
                 sn_vec_at(sn_obj_id_t, &module->type_objects[SN_INST], instance));
     }
+    sn_design_begin_rebuild(design);
+    if (profile) profile->traversal = sn_ff_map_elapsed(profile);
     for (module_id = 0; module_id < module_count; ++module_id)
     {
+        if (profile) sn_profile_progress(profile->monitor, "map", "definitions", module_id, module_count);
         sn_module_t* module = sn_design_get_module(design, module_id);
         size_t object_count = module->obj_types.size;
         size_t register_count = module->type_objects[SN_REG_OUT].size;
         if (!reachable[module_id] || !register_count || (module->flags & SN_MODULE_PRIMITIVE))
             continue;
+        if (profile) start = profile->stamp = profile->now();
         replacement = (sn_obj_id_t*)malloc(object_count * sizeof(*replacement));
         inverted = (sn_obj_id_t*)malloc(object_count * sizeof(*inverted));
         if (!replacement || !inverted)
@@ -481,6 +507,7 @@ static inline bool sn_design_map_ff_internal(sn_design_t* design, sn_module_id_t
             bit_outputs = NULL;
             ++stats->registers;
         }
+        if (profile) profile->construct += sn_ff_map_elapsed(profile);
         remove = (uint8_t*)calloc(module->obj_types.size, 1);
         if (!remove)
         {
@@ -500,19 +527,31 @@ static inline bool sn_design_map_ff_internal(sn_design_t* design, sn_module_id_t
                     if (fanin < object_count && replacement[fanin] != SN_INVALID_ID)
                         sn_obj_connect(module, object, pin, replacement[fanin]);
                 }
+        if (profile) profile->reconnect += sn_ff_map_elapsed(profile);
         sn_name_id_t name = module->name;
         char temporary[80];
         uint32_t suffix = (uint32_t)design->modules.size;
         do { snprintf(temporary, sizeof(temporary), "sn_ff_module_%u", suffix++); }
         while (sn_design_find_module(design, temporary) != SN_INVALID_ID);
         sn_module_id_t rebuilt = sn_boundary_dup_filtered_topo(design, module_id, remove, temporary);
+        if (profile) profile->compact += sn_ff_map_elapsed(profile);
         sn_design_replace_appended_module(design, module_id, name, rebuilt);
         free(remove); remove = NULL;
         free(replacement); replacement = NULL;
         free(inverted); inverted = NULL;
+        if (profile)
+        {
+            profile->replace += sn_ff_map_elapsed(profile);
+            if (!stats->modules || profile->stamp - start > profile->slowest)
+            {
+                profile->slowest = profile->stamp - start;
+                profile->slowest_module = module_id;
+            }
+        }
         ++stats->modules;
     }
 cleanup:
+    sn_design_end_rebuild(design);
     if (reason && diagnostics)
         fprintf(diagnostics, "Cannot map FF: module %u, register %u, bit %u: %s.\n", module_id, reg, bit, reason);
     if (candidates)
@@ -526,6 +565,14 @@ cleanup:
     free(remove);
     sn_vec_destroy(&pending);
     return !reason;
+}
+
+static inline bool sn_design_map_ff_internal(sn_design_t* design, sn_module_id_t root, const uint8_t* target_cells,
+                                             bool discard_init, bool assume_exclusive, bool allow_async_load,
+                                             sn_ff_map_stats_t* stats, FILE* diagnostics)
+{
+    return sn_design_map_ff_profile(design, root, target_cells, discard_init, assume_exclusive,
+                                    allow_async_load, stats, diagnostics, NULL);
 }
 
 /**Function*************************************************************
