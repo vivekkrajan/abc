@@ -13667,6 +13667,11 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
         std::fprintf(stderr, "sn-slang: warning: -c has limited support without the current SN Slang patch\n");
 #endif
     }
+    if (approximate)
+    {
+        // Legacy tools accept a hierarchical name in a constant expression; Slang rejects it.
+        driver.options.compilationFlags.at(CompilationFlags::AllowHierarchicalConst) = true;
+    }
     // A default time scale avoids a compilation error when concatenated pickles mix modules with and without an
     // explicit `timescale directive. Timing controls are still interpreted by the normal SN timing-pattern code.
     driver.options.timeScale = "1ns/1ns";
