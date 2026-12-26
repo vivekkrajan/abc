@@ -245,11 +245,36 @@ void Abc_FrameUpdateGiaInt( Abc_Frame_t * pAbc, Gia_Man_t * pNew, int fKeepGias 
         pNew->vNamesNode = pAbc->pGia->vNamesNode;
         pAbc->pGia->vNamesNode = NULL;
     }
+    // transfer the packed Verilog ports of read_verilog2 to the AIG derived from the current one
+    if (!pNew->vVlgPorts && pAbc->pGia && pAbc->pGia->vVlgPorts)
+    {
+        pNew->vVlgPorts = pAbc->pGia->vVlgPorts;
+        pAbc->pGia->vVlgPorts = NULL;
+    }
     // update
     if ( pAbc->pGia2 )
         Gia_ManStop( pAbc->pGia2 );
     pAbc->pGia2 = pAbc->pGia;
     pAbc->pGia  = pNew;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Installs an AIG that was read in, not derived from the current one.]
+
+  Description [Such an AIG does not inherit the packed Verilog ports that
+  read_verilog2 saved for the current AIG.]
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
+void Abc_FrameUpdateGiaRead( Abc_Frame_t * pAbc, Gia_Man_t * pNew )
+{
+    if ( pNew && pNew != pAbc->pGia && pAbc->pGia )
+        Vec_StrFreeP( &pAbc->pGia->vVlgPorts );
+    Abc_FrameUpdateGia( pAbc, pNew );
 }
 
 /**Function*************************************************************

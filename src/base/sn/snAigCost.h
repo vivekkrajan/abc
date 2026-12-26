@@ -21,6 +21,7 @@
 #define ABC__base__sn__snAigCost_h
 
 #include "sn.h"
+#include "snProfile.h"
 
 ABC_NAMESPACE_HEADER_START
 
@@ -74,6 +75,10 @@ typedef struct Sn_AigCost_t_
 // Top == SN_INVALID_ID selects the last definition. The result is caller-owned;
 // failure sets *ppResult to NULL and never changes the SN graph.
 extern int Sn_AigCostCompute( const sn_design_t * pDesign, unsigned Top, int fAll,
+    double FlopArea, double SramArea, Sn_AigCost_t ** ppResult, char * pError, unsigned nError );
+extern int Sn_AigCostComputeProfile( const sn_design_t * pDesign, unsigned Top, int fAll, FILE * pProfile,
+    double FlopArea, double SramArea, Sn_AigCost_t ** ppResult, char * pError, unsigned nError );
+extern int Sn_AigCostComputeMonitored( const sn_design_t * pDesign, unsigned Top, int fAll, sn_profile_t * pMonitor,
     double FlopArea, double SramArea, Sn_AigCost_t ** ppResult, char * pError, unsigned nError );
 extern void Sn_AigCostFree( Sn_AigCost_t * p );
 

@@ -40,10 +40,40 @@ module top (input logic [3:0] a, output logic signed [3:0] y);
 endmodule
 EOT
 
+cat > inherited.sv <<'EOT'
+module top (input logic [3:0] a, output logic [3:0] t, y);
+  logic [6:0] y;
+  assign t = a;
+  assign y = a;
+endmodule
+EOT
+cat > unpacked.sv <<'EOT'
+module top (input logic [3:0] a, output logic [3:0] y [1:0]);
+  logic [7:0] y [1:0];
+  assign y[0] = a;
+  assign y[1] = ~a;
+endmodule
+EOT
+cat > shadow.sv <<'EOT'
+typedef logic [3:0] T;
+module top (input logic [7:0] a, output T y);
+  typedef logic [7:0] T;
+  T y;
+  assign y = a;
+endmodule
+EOT
+sed 's/logic \[6:0\] y;/logic [3:0] y;/' inherited.sv > inherited_ok.sv
+sed 's/logic \[7:0\] y/logic [3:0] y/' unpacked.sv > unpacked_ok.sv
+sed 's/logic \[6:0\] y;/logic [0:3] y;/' inherited.sv > reversed.sv
+sed 's/logic \[7:0\] y \[1:0\]/logic [3:0] y [0:1]/' unpacked.sv > shape.sv
+
 if "$SN" -V -M top -o strict.sn ok.sv > strict.log 2>&1; then fail "strict mode accepted a redeclared port"; fi
 grep -q 'redefinition of' strict.log || { cat strict.log; fail "strict mode did not report the redefinition"; }
 "$SN" -c -V -M top -o ok.sn ok.sv > ok.log 2>&1 || { cat ok.log; fail "-c rejected a compatible redeclaration"; }
-for f in width sign; do
+for f in inherited_ok unpacked_ok; do
+    "$SN" -c -V -M top -o "$f.sn" "$f.sv" > "$f.log" 2>&1 || { cat "$f.log"; fail "rejected $f"; }
+done
+for f in width sign inherited unpacked reversed shape shadow; do
     if "$SN" -c -V -M top -o $f.sn $f.sv > $f.log 2>&1; then fail "-c accepted a $f mismatch"; fi
     grep -q 'redeclared in the body of' $f.log || { cat $f.log; fail "missing $f mismatch error"; }
 done

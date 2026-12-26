@@ -32,6 +32,7 @@
 #include "misc/mem/mem.h"
 #include "misc/st/st.h"
 #include "mio.h"
+#include "mioSeq.h"
  
 ABC_NAMESPACE_HEADER_START
 
@@ -91,6 +92,7 @@ struct  Mio_LibraryStruct_t_
     Vec_Int_t *        vConfigs;
     Vec_Mem_t *        vTtMem2[3]; 
     Vec_Int_t *        vTt2Match2[3];
+    Mio_SeqLib_t *     pSeq;        // import-only state and tie cells
 }; 
 
 struct  Mio_GateStruct_t_
@@ -149,6 +151,8 @@ struct  Mio_PinStruct_t_
 
 /*=== mio.c =============================================================*/
 /*=== mioRead.c =============================================================*/
+/*=== mioSeq.c =============================================================*/
+extern void Mio_SeqReadGenlib( Mio_Library_t * pLib, char * pName, char * pText, st__table * tExclude );
 /*=== mioUtils.c =============================================================*/
 
 

@@ -19,6 +19,7 @@
 ***********************************************************************/
 
 #include "ioAbc.h"
+#include "base/vlg/vlg.h"
 #include "base/main/mainInt.h"
 #include "aig/saig/saig.h"
 #include "proof/abs/abs.h"
@@ -54,6 +55,7 @@ static int IoCommandReadPla     ( Abc_Frame_t * pAbc, int argc, char **argv );
 static int IoCommandReadPlaMo   ( Abc_Frame_t * pAbc, int argc, char **argv );
 static int IoCommandReadTruth   ( Abc_Frame_t * pAbc, int argc, char **argv );
 static int IoCommandReadCnf     ( Abc_Frame_t * pAbc, int argc, char **argv );
+static int IoCommandReadVerilog2( Abc_Frame_t * pAbc, int argc, char **argv );
 static int IoCommandReadVerilog ( Abc_Frame_t * pAbc, int argc, char **argv );
 static int IoCommandReadStatus  ( Abc_Frame_t * pAbc, int argc, char **argv );
 static int IoCommandReadGig     ( Abc_Frame_t * pAbc, int argc, char **argv );
@@ -137,6 +139,7 @@ void Io_Init( Abc_Frame_t * pAbc )
     Cmd_CommandAdd( pAbc, "I/O", "read_truth",    IoCommandReadTruth,    1 );
     Cmd_CommandAdd( pAbc, "I/O", "read_cnf",      IoCommandReadCnf,      1 );    
     Cmd_CommandAdd( pAbc, "I/O", "read_verilog",  IoCommandReadVerilog,  1 );
+    Cmd_CommandAdd( pAbc, "I/O", "read_verilog2", IoCommandReadVerilog2, 1 );
     Cmd_CommandAdd( pAbc, "I/O", "read_status",   IoCommandReadStatus,   0 );
     Cmd_CommandAdd( pAbc, "I/O", "&read_gig",     IoCommandReadGig,      0 );
     Cmd_CommandAdd( pAbc, "I/O", "read_json",     IoCommandReadJson,     0 );
@@ -287,7 +290,7 @@ int IoCommandRead( Abc_Frame_t * pAbc, int argc, char ** argv )
                 Abc_Print( 1, "Abc_CommandBlast(): Bit-blasting has failed.\n" );
                 return 0;
             }
-            Abc_FrameUpdateGia( pAbc, pGia );
+            Abc_FrameUpdateGiaRead( pAbc, pGia );
         }
         return 0;
     }
@@ -1640,6 +1643,74 @@ usage:
 
 /**Function*************************************************************
 
+  Synopsis    [Reads structural Verilog and publishes the result only on success.]
+
+  Description []
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
+static int IoCommandReadVerilog2( Abc_Frame_t * pAbc, int argc, char ** argv )
+{
+    Abc_Ntk_t * pNtk;
+    char * pTop = NULL;
+    int c, fMapped = 0, fNoScan = 0;
+    Extra_UtilGetoptReset();
+    while ( (c = Extra_UtilGetopt(argc, argv, "Mmsh")) != EOF )
+    {
+        switch ( c )
+        {
+        case 'M':
+            if ( globalUtilOptind >= argc )
+            {
+                Abc_Print( -1, "Command line switch \"-M\" should be followed by a string.\n" );
+                goto usage;
+            }
+            pTop = argv[globalUtilOptind++];
+            break;
+        case 'm':
+            fMapped ^= 1;
+            break;
+        case 's':
+            fNoScan ^= 1;
+            break;
+        default:
+            goto usage;
+        }
+    }
+    if ( argc != globalUtilOptind + 1 )
+        goto usage;
+    pNtk = Vlg_Read( argv[globalUtilOptind], pTop, fMapped, fNoScan );
+    if ( !pNtk )
+        return 1;
+    Abc_FrameReplaceCurrentNetwork( pAbc, pNtk );
+    Abc_FrameClearVerifStatus( pAbc );
+    return 0;
+
+usage:
+    fprintf( pAbc->Err, "usage: read_verilog2 [-M <str>] [-msh] <file>\n" );
+    fprintf( pAbc->Err, "\t           reads and flattens a structural Verilog netlist\n" );
+    fprintf( pAbc->Err, "\t-M <str> : the name of the top module [default = the only module that is not instantiated]\n" );
+    fprintf( pAbc->Err, "\t-m       : toggle reading a netlist mapped with the current library [default = %s]\n", fMapped ? "yes" : "no" );
+    fprintf( pAbc->Err, "\t-s       : toggle disabling scan, using only the functional data input of scan cells [default = %s]\n", fNoScan ? "yes" : "no" );
+    fprintf( pAbc->Err, "\t-h       : print the command usage\n" );
+    fprintf( pAbc->Err, "\t<file>   : the name of a file to read\n" );
+    fprintf( pAbc->Err, "\t           \n" );
+    fprintf( pAbc->Err, "\t           The input may contain a module hierarchy, packed ports, constants, fixed slices,\n" );
+    fprintf( pAbc->Err, "\t           concatenations, scalar Boolean expressions, gate primitives and ABC LUTs,\n" );
+    fprintf( pAbc->Err, "\t           or, with -m, cells of the library read by read_lib or read_genlib (named pins only).\n" );
+    fprintf( pAbc->Err, "\t           Edge-triggered assignments and state cells become registers that advance together;\n" );
+    fprintf( pAbc->Err, "\t           asynchronous controls, latch transparency and separate clocks are ignored with warnings.\n" );
+    fprintf( pAbc->Err, "\t           Word-level operators, memories, bidirectional ports and general RTL are not supported.\n" );
+    fprintf( pAbc->Err, "\t           For example, \"read_lib a.lib; read_verilog2 -m a.v; write_verilog -b b.v\" reads\n" );
+    fprintf( pAbc->Err, "\t           a mapped netlist and writes it back with the original port list.\n" );
+    return 1;
+}
+
+/**Function*************************************************************
+
   Synopsis    []
 
   Description []
@@ -1805,7 +1876,7 @@ int IoCommandReadGig( Abc_Frame_t * pAbc, int argc, char ** argv )
 
     // set the new network
     pAig = Gia_ManReadGig( pFileName );
-    Abc_FrameUpdateGia( pAbc, pAig );
+    Abc_FrameUpdateGiaRead( pAbc, pAig );
     return 0;
 
 usage:
@@ -2152,7 +2223,7 @@ int IoCommandReadMMGia( Abc_Frame_t * pAbc, int argc, char ** argv )
     Abc_NtkToAig( pNtk );
     pGia = Abc_NtkAigToGia( pNtk, 0 );
     Abc_NtkDelete( pNtk );
-    Abc_FrameUpdateGia( pAbc, pGia );
+    Abc_FrameUpdateGiaRead( pAbc, pGia );
     Abc_FrameClearVerifStatus( pAbc );
     return 0;
 
@@ -3926,14 +3997,17 @@ int IoCommandWriteVerilog( Abc_Frame_t * pAbc, int argc, char **argv )
 {
     extern void Io_WriteVerilogLut( Abc_Ntk_t * pNtk, char * pFileName, int nLutSize, int fFixed, int fNoModules, int fNewInterface );
     char * pFileName;
-    int c, fFixed = 0, fOnlyAnds = 0, fNoModules = 0, fNewInterface = 0;
+    int c, fBuses = 0, fFixed = 0, fOnlyAnds = 0, fNoModules = 0, fNewInterface = 0;
     int nLutSize = -1;
 
     Extra_UtilGetoptReset();
-    while ( ( c = Extra_UtilGetopt( argc, argv, "Kfamnh" ) ) != EOF )
+    while ( ( c = Extra_UtilGetopt( argc, argv, "Kbfamnh" ) ) != EOF )
     {
         switch ( c )
         {
+            case 'b':
+                fBuses ^= 1;
+                break;
             case 'K':
                 if ( globalUtilOptind >= argc )
                 {
@@ -3974,6 +4048,13 @@ int IoCommandWriteVerilog( Abc_Frame_t * pAbc, int argc, char **argv )
         nLutSize = 6;
     // get the output file name
     pFileName = argv[globalUtilOptind];
+    if ( fBuses && (nLutSize >= 2 || fNewInterface || fNoModules) )
+        goto usage;
+    // a network that read_verilog2 imported with simplifications
+    if ( Vlg_NtkApprox(pAbc->pNtkCur) && Abc_NtkLatchNum(pAbc->pNtkCur) )
+        fprintf( pAbc->Err, "Warning: The registers follow the single-step ABC model. Controls and clocks simplified by read_verilog2 are not restored.\n" );
+    if ( fBuses )
+        return !Vlg_Write( pAbc->pNtkCur, pFileName, fOnlyAnds );
     // call the corresponding file writer
     if ( nLutSize >= 2 && nLutSize <= 6 )
         Io_WriteVerilogLut( pAbc->pNtkCur, pFileName, nLutSize, fFixed, fNoModules, fNewInterface );
@@ -3988,9 +4069,10 @@ int IoCommandWriteVerilog( Abc_Frame_t * pAbc, int argc, char **argv )
     return 0;
 
 usage:
-    fprintf( pAbc->Err, "usage: write_verilog [-K num] [-famnh] <file>\n" );
+    fprintf( pAbc->Err, "usage: write_verilog [-K num] [-bfamnh] <file>\n" );
     fprintf( pAbc->Err, "\t         writes the current network in Verilog format\n" );
     fprintf( pAbc->Err, "\t-K num : write the network using instances of K-LUTs (2 <= K <= 6) [default = not used]\n" );
+    fprintf( pAbc->Err, "\t-b     : toggle writing the original ports of a network from read_verilog2 (only -a can be added) [default = %s]\n", fBuses? "yes":"no" );
     fprintf( pAbc->Err, "\t-f     : toggle using fixed format [default = %s]\n", fFixed? "yes":"no" );
     fprintf( pAbc->Err, "\t-a     : toggle writing expressions with only ANDs (without XORs and MUXes) [default = %s]\n", fOnlyAnds? "yes":"no" );
     fprintf( pAbc->Err, "\t-m     : toggle writing additional modules [default = %s]\n", !fNoModules? "yes":"no" );

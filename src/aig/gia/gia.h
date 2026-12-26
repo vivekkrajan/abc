@@ -258,6 +258,7 @@ struct Gia_Man_t_
     Vec_Int_t *    vMFFCsLuts;        // MFFCs for each lut
     Vec_Ptr_t *    vLutsRankings;     // LUTs rankings of inputs
     double         dSavedArea;        // measured solution area at MappedDelay, or -1 if unavailable
+    Vec_Str_t *    vVlgPorts;         // packed Verilog ports saved by read_verilog2
 };
 
 
@@ -1753,6 +1754,8 @@ extern Gia_Man_t *         Mf_ManPerformMappingWithStop( Gia_Man_t * pGia, Jf_Pa
                               int (*pFuncStop)(void *), void * pStopData );
 extern void *              Mf_ManGenerateCnf( Gia_Man_t * pGia, int nLutSize, int fCnfObjIds, int fAddOrCla, int fMapping, int fVerbose );
 /*=== giaMini.c ===========================================================*/
+struct Mini_Aig_t_;
+extern Gia_Man_t *         Gia_ManFromMiniAig( struct Mini_Aig_t_ * p, Vec_Int_t ** pvCopies, int fGiaSimple );
 extern Gia_Man_t *         Gia_ManReadMiniAig( char * pFileName, int fGiaSimple );
 extern void                Gia_ManWriteMiniAig( Gia_Man_t * pGia, char * pFileName );
 extern Gia_Man_t *         Gia_ManReadMiniLut( char * pFileName );

@@ -255,7 +255,7 @@ int Abc_CommandCollapse( Abc_Frame_t * pAbc, int argc, char ** argv )
         return 1;
     if ( fInv )
         Gia_ManInvertPos( pNew );
-    Abc_FrameUpdateGia( pAbc, pNew );
+    Abc_FrameUpdateGiaRead( pAbc, pNew );
     return 0;
 usage:
     Abc_Print( -2, "usage: %%collapse [-T <module>] [-crvh] <file_name>\n" );

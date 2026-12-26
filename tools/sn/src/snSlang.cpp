@@ -55,6 +55,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -4122,6 +4123,13 @@ struct ModuleImporter
                     }
                     return lower_sparse_selection(selector, alternatives, zero);
                 }
+                if (!constant_minus_selector && adjustment == 0)
+                {
+                    if (selector_bits < 31 && (uint32_t(1) << selector_bits) == sn_obj_width(module, value))
+                        return sn_module_add_bmux(module, selector, value, 1, false, nullptr);
+                    sn_obj_id_t fanins[2] = {value, selector};
+                    return sn_module_add_operator(module, SN_SHR, 1, false, 2, fanins, nullptr);
+                }
                 std::vector<uint32_t> words(sn_const_word_count(selector_bits));
                 words[0] = uint32_t(adjustment);
                 sn_obj_id_t constant_offset =
@@ -4132,19 +4140,11 @@ struct ModuleImporter
                     sn_module_add_operator(module, SN_GE, 1, false, 2, compare_fanins, nullptr);
                 sn_obj_id_t right_offset = sn_module_add_operator(module, SN_SUB, selector_bits, false, 2,
                                                                    compare_fanins, nullptr);
-                sn_obj_id_t left_fanins[2] = {compare_fanins[1], compare_fanins[0]};
-                sn_obj_id_t left_offset =
-                    sn_module_add_operator(module, SN_SUB, selector_bits, false, 2, left_fanins, nullptr);
                 sn_obj_id_t right_fanins[2] = {value, right_offset};
-                sn_obj_id_t shifted_right = sn_module_add_operator(module, SN_SHR, sn_obj_width(module, value),
-                                                                    false, 2, right_fanins, nullptr);
-                sn_obj_id_t left_shift_fanins[2] = {value, left_offset};
-                sn_obj_id_t shifted_left = sn_module_add_operator(module, SN_SHL, sn_obj_width(module, value), false,
-                                                                   2, left_shift_fanins, nullptr);
-                sn_obj_id_t mux_fanins[SN_MUX_FANIN_COUNT] = {nonnegative, shifted_right, shifted_left};
-                sn_obj_id_t shifted = sn_module_add_operator(module, SN_MUX, sn_obj_width(module, value), false,
-                                                              SN_MUX_FANIN_COUNT, mux_fanins, nullptr);
-                return sn_module_add_slice(module, shifted, 0, 0, nullptr);
+                sn_obj_id_t selected_bit = sn_module_add_operator(module, SN_SHR, 1, false, 2, right_fanins, nullptr);
+                // A negative physical offset selects outside the packed value.
+                sn_obj_id_t gate[2] = {nonnegative, selected_bit};
+                return sn_module_add_operator(module, SN_BIT_AND, 1, false, 2, gate, nullptr);
             }
             // An unsigned elaborated expression such as 0 - 1 can arrive as 32'hffffffff. It is simply an
             // out-of-range select (and therefore X in SystemVerilog, concretized to zero by SN), not an oversized
@@ -4236,39 +4236,31 @@ struct ModuleImporter
                         ++selector_bits;
                     base = sn_module_add_operator(module, SN_CAST, selector_bits, false, 1, &base, nullptr);
                 }
+                auto shift_selected = [&](sn_obj_type_t direction, sn_obj_id_t distance) {
+                    if (selected_element_bits > 1)
+                    {
+                        std::vector<uint32_t> scale_words(sn_const_word_count(selector_bits));
+                        scale_words[0] = selected_element_bits;
+                        sn_obj_id_t scale = sn_module_add_const(module, selector_bits, false, scale_words.data(), nullptr);
+                        sn_obj_id_t factors[2] = {distance, scale};
+                        distance = sn_module_add_operator(module, SN_MUL, selector_bits, false, 2, factors, nullptr);
+                    }
+                    sn_obj_id_t args[2] = {value, distance};
+                    return sn_module_add_operator(module, direction, selected_bits, false, 2, args, nullptr);
+                };
+                if (!constant_minus_base && adjustment == 0)
+                    return extend_result(shift_selected(SN_SHR, base));
                 std::vector<uint32_t> words(sn_const_word_count(selector_bits));
                 words[0] = uint32_t(adjustment);
-                sn_obj_id_t constant_offset =
-                    sn_module_add_const(module, selector_bits, false, words.data(), nullptr);
-                sn_obj_id_t compare_fanins[2] = {constant_minus_base ? constant_offset : base,
-                                                  constant_minus_base ? base : constant_offset};
-                sn_obj_id_t nonnegative =
-                    sn_module_add_operator(module, SN_GE, 1, false, 2, compare_fanins, nullptr);
-                sn_obj_id_t right_offset = sn_module_add_operator(module, SN_SUB, selector_bits, false, 2,
-                                                                   compare_fanins, nullptr);
-                sn_obj_id_t left_fanins[2] = {compare_fanins[1], compare_fanins[0]};
-                sn_obj_id_t left_offset =
-                    sn_module_add_operator(module, SN_SUB, selector_bits, false, 2, left_fanins, nullptr);
-                if (selected_element_bits > 1)
-                {
-                    std::vector<uint32_t> scale_words(sn_const_word_count(selector_bits));
-                    scale_words[0] = selected_element_bits;
-                    sn_obj_id_t scale = sn_module_add_const(module, selector_bits, false, scale_words.data(), nullptr);
-                    sn_obj_id_t right_scale[2] = {right_offset, scale};
-                    right_offset = sn_module_add_operator(module, SN_MUL, selector_bits, false, 2, right_scale, nullptr);
-                    sn_obj_id_t left_scale[2] = {left_offset, scale};
-                    left_offset = sn_module_add_operator(module, SN_MUL, selector_bits, false, 2, left_scale, nullptr);
-                }
-                sn_obj_id_t right_shift_fanins[2] = {value, right_offset};
-                sn_obj_id_t shifted_right = sn_module_add_operator(module, SN_SHR, sn_obj_width(module, value),
-                                                                    false, 2, right_shift_fanins, nullptr);
-                sn_obj_id_t left_shift_fanins[2] = {value, left_offset};
-                sn_obj_id_t shifted_left = sn_module_add_operator(module, SN_SHL, sn_obj_width(module, value), false,
-                                                                   2, left_shift_fanins, nullptr);
-                sn_obj_id_t mux_fanins[SN_MUX_FANIN_COUNT] = {nonnegative, shifted_right, shifted_left};
-                sn_obj_id_t shifted = sn_module_add_operator(module, SN_MUX, sn_obj_width(module, value), false,
-                                                              SN_MUX_FANIN_COUNT, mux_fanins, nullptr);
-                return extend_result(sn_module_add_slice(module, shifted, int32_t(selected_bits - 1), 0, nullptr));
+                sn_obj_id_t offset = sn_module_add_const(module, selector_bits, false, words.data(), nullptr);
+                sn_obj_id_t forward[2] = {constant_minus_base ? offset : base, constant_minus_base ? base : offset};
+                sn_obj_id_t reverse[2] = {forward[1], forward[0]};
+                sn_obj_id_t nonnegative = sn_module_add_operator(module, SN_GE, 1, false, 2, forward, nullptr);
+                sn_obj_id_t right = sn_module_add_operator(module, SN_SUB, selector_bits, false, 2, forward, nullptr);
+                sn_obj_id_t left = sn_module_add_operator(module, SN_SUB, selector_bits, false, 2, reverse, nullptr);
+                sn_obj_id_t mux[SN_MUX_FANIN_COUNT] = {nonnegative, shift_selected(SN_SHR, right),
+                                                       shift_selected(SN_SHL, left)};
+                return extend_result(sn_module_add_operator(module, SN_MUX, selected_bits, false, 3, mux, nullptr));
             }
             if (!left || !right || *left < INT32_MIN || *left > INT32_MAX || *right < INT32_MIN ||
                 *right > INT32_MAX)
@@ -13333,44 +13325,54 @@ static std::string_view blackbox_reason(const Compilation& compilation, const In
     return {};
 }
 
-// With AllowMergingAnsiPorts Slang keeps only the body declaration and drops the type written in the port
-// header. Accept the redeclaration only when both declare the same width and signedness.
-static bool check_merged_ansi_ports(const Compilation& compilation, const InstanceBodySymbol& body)
+/**Function*************************************************************
+
+  Synopsis    [Checks the header types discarded by AllowMergingAnsiPorts.]
+
+***********************************************************************/
+static bool check_merged_ansi_ports(const InstanceBodySymbol& body)
 {
+    auto& compilation = body.getCompilation();
+    const syntax::DataTypeSyntax* previous = nullptr;
     for (const Symbol* symbol : body.getPortList())
     {
+        const auto* inherited = previous;
+        previous = nullptr;
         const auto* port = symbol->as_if<PortSymbol>();
-        if (!port || !port->isAnsiPort || !port->internalSymbol)
+        if (!port || !port->isAnsiPort)
             continue;
         const auto* declarator = port->getSyntax() ? port->getSyntax()->as_if<syntax::DeclaratorSyntax>() : nullptr;
-        if (!declarator || !declarator->parent || declarator->parent->kind != syntax::SyntaxKind::ImplicitAnsiPort ||
-            port->internalSymbol->getSyntax() == declarator)
+        if (!declarator || !declarator->parent || declarator->parent->kind != syntax::SyntaxKind::ImplicitAnsiPort)
             continue;
         const auto& header = *declarator->parent->as<syntax::ImplicitAnsiPortSyntax>().header;
-        const syntax::DataTypeSyntax* data_type = nullptr;
         if (header.kind == syntax::SyntaxKind::VariablePortHeader)
-            data_type = header.as<syntax::VariablePortHeaderSyntax>().dataType;
-        else if (header.kind == syntax::SyntaxKind::NetPortHeader)
-            data_type = header.as<syntax::NetPortHeaderSyntax>().dataType;
-        const auto* value = port->internalSymbol->as_if<ValueSymbol>();
-        if (!data_type || !value || !declarator->dimensions.empty() || value->getType().isUnpackedArray())
-            continue;
-        if (data_type->kind == syntax::SyntaxKind::ImplicitType &&
-            data_type->as<syntax::ImplicitTypeSyntax>().dimensions.empty())
-            continue;
-        ASTContext context(body, LookupLocation::max);
-        const Type& declared = Type::fromSyntax(const_cast<Compilation&>(compilation), *data_type, context, nullptr);
-        const Type& merged = value->getType();
-        if (declared.isError() || merged.isError() || !declared.isIntegral() || !merged.isIntegral())
-            continue;
-        if (declared.getBitWidth() != merged.getBitWidth() || declared.isSigned() != merged.isSigned())
         {
-            std::fprintf(stderr, "sn-slang: error: port '%.*s' is redeclared in the body of '%.*s' with a different "
-                                 "type\n",
-                         int(port->name.size()), port->name.data(), int(body.getDefinition().name.size()),
-                         body.getDefinition().name.data());
-            return false;
+            const auto& variable = header.as<syntax::VariablePortHeaderSyntax>();
+            previous = variable.dataType;
+            // In "output logic [3:0] a, b", b inherits the type, not a's unpacked dimensions.
+            const auto* implicit = previous->as_if<syntax::ImplicitTypeSyntax>();
+            if (!variable.direction && !variable.varKeyword && implicit && !implicit->signing &&
+                implicit->dimensions.empty())
+                previous = inherited;
         }
+        else if (header.kind == syntax::SyntaxKind::NetPortHeader)
+            previous = header.as<syntax::NetPortHeaderSyntax>().dataType;
+        if (!port->internalSymbol || port->internalSymbol->getSyntax() == declarator)
+            continue;
+        const auto* value = port->internalSymbol->as_if<ValueSymbol>();
+        if (previous && value)
+        {
+            // A later typedef or import in the body must not change the header type.
+            ASTContext context(body, port->getParentScope() == &body ? LookupLocation::after(*port) : LookupLocation::max);
+            const Type& element = Type::fromSyntax(compilation, *previous, context, nullptr);
+            const Type& declared = Type::fromSyntax(compilation, element, declarator->dimensions, context);
+            if (!element.isError() && !declared.isError() && declared.isMatching(value->getType()))
+                continue;
+        }
+        std::fprintf(stderr, "sn-slang: error: port '%.*s' is redeclared in the body of '%.*s' with a different type\n",
+                     int(port->name.size()), port->name.data(), int(body.getDefinition().name.size()),
+                     body.getDefinition().name.data());
+        return false;
     }
     return true;
 }
@@ -13571,6 +13573,60 @@ static constexpr Flags sn_unused_code_flag()
         return Flags::IgnoreUninstantiatedModules;
 }
 
+/**Function*************************************************************
+
+  Synopsis    [Supplies optional two-state arithmetic models for missing modules.]
+
+  Description [Use ordinary RTL elaboration for port binding, parameter
+               specialization and width checks. Explicit source and library
+               definitions take precedence. Require explicit dimensions.]
+
+***********************************************************************/
+static void add_dw_models(driver::Driver& driver, std::set<std::string_view>& models)
+{
+    sn_slang_liberty::Scan scan;
+    for (const auto& tree : driver.syntaxTrees)
+        tree->root().visit(scan);
+    std::string source;
+    auto supply = [&](const char* name, const char* rtl) {
+        if (scan.definitions.contains(name) ||
+            std::none_of(scan.instances.begin(), scan.instances.end(),
+                         [name](auto* inst) { return inst->type.valueText() == name; }))
+            return;
+        source += rtl;
+        models.emplace(name);
+    };
+    supply("DW01_add", R"(
+module DW01_add #(parameter integer width) (
+    input wire [width-1:0] A, B, input wire CI, output wire [width-1:0] SUM, output wire CO);
+    if (width <= 0) $error("DW01_add requires positive width");
+    assign {CO, SUM} = {1'b0, A} + {1'b0, B} + CI;
+endmodule
+)");
+    supply("DW02_mult", R"(
+module DW02_mult #(parameter integer A_width, B_width) (
+    input wire [A_width-1:0] A, input wire [B_width-1:0] B, input wire TC,
+    output wire [A_width+B_width-1:0] PRODUCT);
+    if (A_width <= 0 || B_width <= 0) $error("DW02_mult requires positive widths");
+    wire signed [A_width:0] x = {TC & A[A_width-1], A};
+    wire signed [B_width:0] y = {TC & B[B_width-1], B};
+    assign PRODUCT = x * y;
+endmodule
+)");
+    supply("DW02_sum", R"(
+module DW02_sum #(parameter integer num_inputs, input_width) (
+    input wire [num_inputs*input_width-1:0] INPUT, output reg [input_width-1:0] SUM);
+    if (num_inputs <= 0 || input_width <= 0) $error("DW02_sum requires positive dimensions");
+    always @* begin
+        SUM = 0;
+        for (integer i = 0; i < num_inputs; i = i + 1)
+            SUM = SUM + INPUT[i*input_width +: input_width];
+    end
+endmodule
+)");
+    sn_slang_liberty::add_library_source(driver, source, "<SN arithmetic models>");
+}
+
 static sn_design_t* read_files_top(int file_count, const char* const* file_paths, const char* top_module,
                                    int define_count, const char* const* defines, int blackbox_count,
                                    const char* const* blackboxes, bool blackbox_empty_modules,
@@ -13586,7 +13642,7 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
                                    int library_map_count = 0, const char* const* library_maps = nullptr,
                                    bool systemverilog_all = false,
                                    int library_unit_count = 0, const char* const* library_units = nullptr,
-                                   bool legacy = false)
+                                   bool legacy = false, bool dw_models = false)
 {
     using clock = std::chrono::steady_clock;
     if (timing)
@@ -13758,6 +13814,9 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
         return nullptr;
     std::unique_ptr<sn_library_t, decltype(&sn_library_release)> library(parsed_library, sn_library_release);
 
+    std::set<std::string_view> supplied_models;
+    if (dw_models)
+        add_dw_models(driver, supplied_models);
     auto parse_end = clock::now();
 
     if (legacy)
@@ -13800,9 +13859,13 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
 
     for (const InstanceBodySymbol* body : bodies)
     {
-        if (legacy && !check_merged_ansi_ports(*compilation, *body))
+        if (legacy && !check_merged_ansi_ports(*body))
             return nullptr;
         std::string_view name = body->getDefinition().name;
+        // Report once per reachable model, even with multiple specializations.
+        if (!supplied_models.empty() && supplied_models.erase(name) && !named_blackboxes.contains(std::string(name)))
+            std::fprintf(stderr, "sn-slang: -W provides a two-state arithmetic model for %.*s\n",
+                         int(name.size()), name.data());
         if (name.size() >= 5 && name.compare(0, 5, "__sn_") == 0)
         {
             std::fprintf(stderr,
@@ -14103,7 +14166,7 @@ extern "C" sn_design_t* sn_slang_read_files_top_options_timed(int file_count, co
                           options->library_source_count, options->library_sources, options->port_layout_file,
                           options->preserve_state, options->library_map_count, options->library_maps,
                           options->systemverilog_all, options->library_unit_count,
-                          options->library_units, options->legacy);
+                          options->library_units, options->legacy, options->dw_models);
 }
 
 extern "C" bool sn_slang_write_binary_files_top_options_timed(int file_count, const char* const* file_paths,

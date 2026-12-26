@@ -86,6 +86,36 @@
 
 ABC_NAMESPACE_IMPL_START
 
+/**Function*************************************************************
+
+  Synopsis    [Selects aggregate SN profiling for the current ABC frame.]
+
+***********************************************************************/
+static int Sn_CompactProfile( Abc_Frame_t * pAbc )
+{
+    const char * pFlag = Cmd_FlagReadByName(pAbc, "snprofile");
+    return pFlag && (!*pFlag || !strcmp(pFlag,"1"));
+}
+
+static int64_t Sn_ProfileTimeNs( void )
+{
+    return (int64_t)Abc_ClockHr();
+}
+
+static sn_profile_t * Sn_ProfileStart( sn_profile_t * p, Abc_Frame_t * pAbc, const char * command, int verbose )
+{
+    int compact = Sn_CompactProfile(pAbc);
+    if ( !compact && !verbose ) return NULL;
+    memset(p,0,sizeof(*p));
+    p->command = command;
+    p->out = Abc_FrameReadOut(pAbc);
+    p->compact = compact != 0;
+    p->now = Sn_ProfileTimeNs;
+    p->last = p->stamp = p->start = p->now();
+    p->keys[p->count++] = "setup";
+    return p;
+}
+
 typedef struct Sn_TargetIdentity_t_
 {
     uint64_t Size, Hash;
@@ -263,7 +293,7 @@ sn_module_id_t Sn_CommandModuleId( const sn_design_t * d, const char * name )
     return (sn_module_id_t)value;
 }
 
-static void Sn_AigCostPrintProfile( const sn_design_t * d, const Sn_AigCost_t * p, FILE * out );
+static void Sn_AigCostPrintProfile( const sn_design_t * d, const Sn_AigCost_t * p, FILE * out, const char * prefix );
 
 /**Function*************************************************************
 
@@ -294,7 +324,7 @@ void Sn_AigCostPrint( const sn_design_t * d, const Sn_AigCost_t * cost, int verb
     fprintf(out,"Expanded AIG costs: %llu ANDs, %llu flop bits, %llu SRAM bits, known area %.9g AND equivalents; unknown masters excluded.\n",
         (unsigned long long)cost->ExpandedAnds,(unsigned long long)cost->ExpandedFlopBits,
         (unsigned long long)cost->ExpandedSramBits,cost->ExpandedArea);
-    if ( verbose ) Sn_AigCostPrintProfile( d, cost, out );
+    if ( verbose ) Sn_AigCostPrintProfile( d, cost, out, "" );
 }
 
 /**Function*************************************************************
@@ -311,6 +341,7 @@ static int Sn_CommandAigCost( Abc_Frame_t * pAbc, int argc, char ** argv )
     double flop = 8, sram = 0.5;
     unsigned top;
     int i, all = 0, verbose = 0;
+    sn_profile_t Timer, * monitor;
     abctime start = Abc_Clock();
     for ( i = 1; i < argc; ++i )
     {
@@ -333,9 +364,19 @@ static int Sn_CommandAigCost( Abc_Frame_t * pAbc, int argc, char ** argv )
     top = name ? Sn_CommandModuleId(p->pDesign,name) : p->Top;
     if ( top == SN_INVALID_ID )
     { fprintf(Abc_FrameReadErr(pAbc),"Unknown module: %s\n",name); return 1; }
-    if ( !Sn_AigCostCompute(p->pDesign,top,all,flop,sram,&cost,error,sizeof(error)) )
+    monitor = Sn_ProfileStart(&Timer,pAbc,"@aig_cost",verbose);
+    if ( !Sn_AigCostComputeMonitored(p->pDesign,top,all,monitor,
+                                 flop,sram,&cost,error,sizeof(error)) )
     { fprintf(Abc_FrameReadErr(pAbc),"AIG characterization: %s\n",error); return 1; }
-    Sn_AigCostPrint(p->pDesign,cost,verbose,Abc_FrameReadOut(pAbc));
+    Sn_AigCostPrint(p->pDesign,cost,monitor && !monitor->compact,Abc_FrameReadOut(pAbc));
+    if ( monitor && monitor->compact )
+    {
+        Sn_AigCostPrintProfile(p->pDesign,cost,monitor->out,sn_profile_prefix(monitor));
+        fprintf(monitor->out,"[snprofile] @aig_cost characterized=%u unknown=%u local_ANDs=%llu "
+                "expanded_ANDs=%llu levels=%u flop_bits=%llu sram_bits=%llu\n",cost->nCharacterized,
+                cost->nOpaque,(unsigned long long)cost->Ands,(unsigned long long)cost->ExpandedAnds,
+                cost->MaxLevels,(unsigned long long)cost->ExpandedFlopBits,(unsigned long long)cost->ExpandedSramBits);
+    }
     fprintf(Abc_FrameReadOut(pAbc),"AIG characterization time: %.6f s. Levels are local to each master, with child and storage boundaries cut.\n",
         (double)(Abc_Clock()-start)/CLOCKS_PER_SEC);
     Sn_AigCostFree(cost);
@@ -347,7 +388,8 @@ usage:
     Abc_Print(-2,"\t-a     : characterize all definitions; expanded totals still use the current top\n");
     Abc_Print(-2,"\t-D num : positive area per flop bit [default = 8]\n");
     Abc_Print(-2,"\t-R num : positive area per SRAM bit [default = 0.5]\n");
-    Abc_Print(-2,"\t-v     : show each master's local costs, occurrences and the operator profile\n");
+    Abc_Print(-2,"\t-v     : report local costs, occurrences, operator costs, structural duplicates and shift tables\n");
+    Abc_Print(-2,"\t         set snprofile for compact aggregate profiling without per-module listings\n");
     Abc_Print(-2,"\t         local levels are not full-hierarchy delay; unsupported or opaque areas remain unknown\n");
     return 1;
 }
@@ -713,7 +755,7 @@ static void Sn_ProfileOrder( const uint64_t * pCounts, int * pOrder )
   Synopsis    [Breaks down cleaned local ANDs without re-blasting any module.]
 
 ***********************************************************************/
-static void Sn_AigCostPrintProfile( const sn_design_t * d, const Sn_AigCost_t * p, FILE * out )
+static void Sn_AigCostPrintProfile( const sn_design_t * d, const Sn_AigCost_t * p, FILE * out, const char * prefix )
 {
     uint64_t Unique[SN_OBJ_TYPE_COUNT] = {0}, Expanded[SN_OBJ_TYPE_COUNT] = {0};
     uint64_t Max[SN_OBJ_TYPE_COUNT] = {0}, Total = 0;
@@ -748,22 +790,22 @@ static void Sn_AigCostPrintProfile( const sn_design_t * d, const Sn_AigCost_t * 
     }
     if ( Total != p->Ands )
     {
-        fprintf( out, "@aig_cost profile unavailable (inconsistent ownership totals).\n" );
+        fprintf( out, "%s@aig_cost profile unavailable (inconsistent ownership totals).\n", prefix );
         return;
     }
     Sn_ProfileOrder( Expanded, Order );
-    fprintf( out, "@aig_cost profile   op          unique_ANDs  expanded_ANDs    share  largest_contributor\n" );
+    fprintf( out, "%s@aig_cost profile   op          unique_ANDs  expanded_ANDs    share  largest_contributor\n", prefix );
     for ( k = 0; k < SN_OBJ_TYPE_COUNT; ++k )
     {
         t = Order[k];
         if ( !Unique[t] ) continue;
-        fprintf( out, "@aig_cost profile   %-10s %12llu %14llu %7.2f%%", Sn_ObjTypeNames[t],
+        fprintf( out, "%s@aig_cost profile   %-10s %12llu %14llu %7.2f%%", prefix, Sn_ObjTypeNames[t],
             (unsigned long long)Unique[t], (unsigned long long)Expanded[t],
             p->ExpandedAnds ? 100.0*Expanded[t]/p->ExpandedAnds : 0.0 );
         if ( Max[t] ) fprintf( out, "  m%u (%llu)", Id[t], (unsigned long long)Max[t] );
         fprintf( out, "\n" );
     }
-    fprintf( out, "@aig_cost profile   total      %12llu %14llu\n",
+    fprintf( out, "%s@aig_cost profile   total      %12llu %14llu\n", prefix,
         (unsigned long long)Total, (unsigned long long)p->ExpandedAnds );
 }
 
@@ -987,7 +1029,7 @@ static int Sn_ModulePortBits( const sn_module_t * pModule, sn_obj_type_t Type, u
     return 1;
 }
 
-static int Sn_DesignPrintCellArea( FILE * pOut, const sn_design_t * pDesign, sn_module_id_t Top )
+static int Sn_DesignPrintCellArea( FILE * pOut, const sn_design_t * pDesign, sn_module_id_t Top, int compact )
 {
     sn_library_t * pLibrary = pDesign->library;
     uint64_t * pMults = Sn_DesignCountModuleOccurrences(pDesign, Top);
@@ -995,6 +1037,7 @@ static int Sn_DesignPrintCellArea( FILE * pOut, const sn_design_t * pDesign, sn_
     uint64_t Counts[4] = {0}, Missing = 0, External = 0, Legacy = 0, Operators = 0, RegBits = 0;
     uint64_t Constants = 0, Ties = 0, ClockGates = 0, ClockPins = 0, PowerPins = 0;
     double Areas[4] = {0}; // combinational, sequential, opaque scalar, macro
+    const char * prefix = compact ? "[snprofile] @ps " : "";
     const char * Kinds[4] = {"comb", "seq", "opaque", "macro"};
     if ( !pMults || (pLibrary && (!pCounts || !sn_library_compile(pLibrary))) )
         goto failed;
@@ -1008,7 +1051,7 @@ static int Sn_DesignPrintCellArea( FILE * pOut, const sn_design_t * pDesign, sn_
             uint32_t Cell = sn_module_is_library_interface(pModule) ?
                 sn_library_find_cell(pLibrary, sn_name_get(&pDesign->names, pModule->name)) : SN_LIB_NONE;
             uint64_t * pCount = Cell == SN_LIB_NONE ? &External : &pCounts[Cell];
-            if ( Cell == SN_LIB_NONE )
+            if ( !compact && Cell == SN_LIB_NONE )
                 fprintf(pOut, "external %s count=%llu area=unavailable\n",
                     sn_name_get(&pDesign->names, pModule->name), (unsigned long long)Mult);
             if ( UINT64_MAX - *pCount < Mult ) goto failed;
@@ -1040,7 +1083,7 @@ static int Sn_DesignPrintCellArea( FILE * pOut, const sn_design_t * pDesign, sn_
             }
         }
     }
-    fprintf(pOut, "Cell histogram (physical owners, hierarchy occurrences; native Liberty area units):\n");
+    if ( !compact ) fprintf(pOut, "Cell histogram (physical owners, hierarchy occurrences; native Liberty area units):\n");
     for ( uint32_t i = 0; pLibrary && i < pLibrary->cell_count; ++i )
     {
         const sn_library_cell_t * pEntry = &pLibrary->cells[i];
@@ -1079,19 +1122,19 @@ static int Sn_DesignPrintCellArea( FILE * pOut, const sn_design_t * pDesign, sn_
         }
         if ( UINT64_MAX - Counts[Kind] < pCounts[i] ) goto failed;
         Counts[Kind] += pCounts[i];
-        fprintf(pOut, "cell %u %s %s count=%llu area=", i, sn_library_cell_name(pLibrary, i), Kinds[Kind],
+        if ( !compact ) fprintf(pOut, "cell %u %s %s count=%llu area=", i, sn_library_cell_name(pLibrary, i), Kinds[Kind],
             (unsigned long long)pCounts[i]);
         if ( !isfinite(pCell->area) || pCell->area < 0 )
         {
             if ( UINT64_MAX - Missing < pCounts[i] ) goto failed;
             Missing += pCounts[i];
-            fprintf(pOut, "unavailable\n");
+            if ( !compact ) fprintf(pOut, "unavailable\n");
         }
         else
         {
             if ( !isfinite(Area) || !isfinite(Areas[Kind] + Area) ) goto failed;
             Areas[Kind] += Area;
-            fprintf(pOut, "%.12g\n", Area);
+            if ( !compact ) fprintf(pOut, "%.12g\n", Area);
         }
     }
     {
@@ -1103,15 +1146,15 @@ static int Sn_DesignPrintCellArea( FILE * pOut, const sn_design_t * pDesign, sn_
             Total += Counts[i];
             Area += Areas[i];
         }
-        fprintf(pOut, "SN cell count: total=%llu comb=%llu seq=%llu opaque=%llu macro=%llu\n",
+        fprintf(pOut, "%sSN cell count: total=%llu comb=%llu seq=%llu opaque=%llu macro=%llu\n", prefix,
             (unsigned long long)Total, (unsigned long long)Counts[0], (unsigned long long)Counts[1],
             (unsigned long long)Counts[2], (unsigned long long)Counts[3]);
-        fprintf(pOut, "SN cell area: total=%.12g comb=%.12g seq=%.12g opaque=%.12g macro=%.12g missing=%llu\n",
+        fprintf(pOut, "%sSN cell area: total=%.12g comb=%.12g seq=%.12g opaque=%.12g macro=%.12g missing=%llu\n", prefix,
             Area, Areas[0], Areas[1], Areas[2], Areas[3], (unsigned long long)Missing);
-        fprintf(pOut, "SN unmapped: operators=%llu register_bits=%llu legacy_gates=%llu external_boxes=%llu\n",
+        fprintf(pOut, "%sSN unmapped: operators=%llu register_bits=%llu legacy_gates=%llu external_boxes=%llu\n", prefix,
             (unsigned long long)Operators, (unsigned long long)RegBits, (unsigned long long)Legacy,
             (unsigned long long)External);
-        fprintf(pOut, "SN inventory: constant_objects=%llu physical_ties=%llu clock_gating_cells=%llu clock_pin_annotations=%llu pg_pins=%llu\n",
+        fprintf(pOut, "%sSN inventory: constant_objects=%llu physical_ties=%llu clock_gating_cells=%llu clock_pin_annotations=%llu pg_pins=%llu\n", prefix,
             (unsigned long long)Constants, (unsigned long long)Ties, (unsigned long long)ClockGates,
             (unsigned long long)ClockPins, (unsigned long long)PowerPins);
         fprintf(pOut, "Power is nominal/on; PG connectivity, clock-tree classification and dynamic/leakage power are not analyzed.\n");
@@ -1304,7 +1347,9 @@ static int Sn_CommandRead( Abc_Frame_t * pAbc, int argc, char ** argv )
     if ( p == NULL )
         return 1;
     Sn_AbcUpdateMan( pAbc, p );
-    if ( fVerbose )
+    if ( Sn_CompactProfile(pAbc) )
+        fprintf(pAbc->Out,"[snprofile] @read definitions=%zu\n",p->pDesign->modules.size);
+    else if ( fVerbose )
         Abc_Print( 1, "Read SN design \"%s\" with %zu modules. Top module is \"%s\".\n", pFileName,
                    p->pDesign->modules.size,
                    sn_name_get(&p->pDesign->names, sn_design_get_module_const(p->pDesign, p->Top)->name) );
@@ -1749,16 +1794,18 @@ static int Sn_CommandLowerMem( Abc_Frame_t * pAbc, int argc, char ** argv )
     sn_lower_mem_t Ctx;
     Vec_Ptr_t * vPaths = Vec_PtrAlloc(4);
     const char * pModule = NULL;
-    int c, Ret = 1, fPreview = 0;
+    int c, Ret = 1, fPreview = 0, fVerbose = 0;
+    sn_profile_t Timer;
     Sn_Man_t * p, * pNew = NULL;
     sn_module_id_t Root, Mapped;
     memset(&Ctx, 0, sizeof(Ctx));
     Extra_UtilGetoptReset();
-    while ((c = Extra_UtilGetopt(argc, argv, "MSIacnh")) != EOF)
+    while ((c = Extra_UtilGetopt(argc, argv, "MSIacnvh")) != EOF)
     {
         if (c == 'a') Ctx.all = true;
         else if (c == 'c') Ctx.multi_writers = !Ctx.multi_writers;
         else if (c == 'n') fPreview = 1;
+        else if (c == 'v') fVerbose ^= 1;
         else if (c == 'M' || c == 'S' || c == 'I')
         {
             if (globalUtilOptind == argc) goto usage;
@@ -1787,6 +1834,8 @@ static int Sn_CommandLowerMem( Abc_Frame_t * pAbc, int argc, char ** argv )
     Ctx.matched = ABC_CALLOC(unsigned char, Ctx.path_count + 1);
     Ctx.out = Abc_FrameReadOut(pAbc);
     Ctx.preview = Ctx.valid = true;
+    Ctx.profile = Sn_ProfileStart(&Timer,pAbc,"@lower_mem",fVerbose);
+    sn_profile_phase(Ctx.profile,"preview");
     sn_lower_mem_visit(&Ctx, Root, "");
     for (size_t i = 0; i < Ctx.path_count; i++)
         if (!Ctx.matched[i])
@@ -1798,22 +1847,26 @@ static int Sn_CommandLowerMem( Abc_Frame_t * pAbc, int argc, char ** argv )
                  "%llu decoded read-mux data bits.\n",
               (unsigned long long)Ctx.memories, (unsigned long long)Ctx.storage_bits,
               (unsigned long long)Ctx.read_reg_bits, (unsigned long long)Ctx.mux_bits);
-    if (Ctx.memories > 32) Abc_Print(1, "  %llu additional selections omitted.\n",
+    if (!(Ctx.profile && Ctx.profile->compact) && Ctx.memories > 32) Abc_Print(1, "  %llu additional selections omitted.\n",
                                    (unsigned long long)(Ctx.memories - 32));
-    if (Ctx.excluded > 10) Abc_Print(1, "  %llu additional selections excluded by -S.\n",
+    if (!(Ctx.profile && Ctx.profile->compact) && Ctx.excluded > 10) Abc_Print(1, "  %llu additional selections excluded by -S.\n",
                                     (unsigned long long)(Ctx.excluded - 10));
     if (Ctx.storage_bits + Ctx.read_reg_bits >= 1048576 || Ctx.mux_bits >= 8388608)
         Abc_Print(1, "Warning: large memory expansion; consider -S or narrower -I selection.\n");
     if (!Ctx.valid) goto done;
     if (fPreview || !Ctx.memories) { Ret = 0; goto done; }
+    sn_profile_phase(Ctx.profile,"copy");
     pNew = Sn_ManDup(p);
     if (!pNew) goto done;
     Ctx.design = pNew->pDesign;
     Ctx.preview = false;
+    Ctx.visits = 0;
+    sn_profile_phase(Ctx.profile,"traversal");
     Ctx.cache = ABC_ALLOC(sn_module_id_t, Ctx.design->modules.size);
     for (size_t i = 0; i < Ctx.design->modules.size; i++) Ctx.cache[i] = SN_INVALID_ID;
     Mapped = sn_lower_mem_visit(&Ctx, Root, "");
     if (!Ctx.valid) goto done;
+    sn_profile_phase(Ctx.profile,"replace");
     // Replace the selected definition, preserving its public name and all
     // callers. The old body is discarded in both top and non-top modes.
     if (Mapped != Root)
@@ -1830,7 +1883,9 @@ static int Sn_CommandLowerMem( Abc_Frame_t * pAbc, int argc, char ** argv )
             pNew->Top = Last;
         }
     }
+    sn_profile_phase(Ctx.profile,"check");
     if (!sn_design_check(Ctx.design, Abc_FrameReadErr(pAbc), false)) goto done;
+    sn_profile_phase(Ctx.profile,"install");
     Sn_ManAdvanceRevision(pNew);
     Sn_AbcUpdateMan(pAbc, pNew);
     pNew = NULL;
@@ -1838,7 +1893,7 @@ static int Sn_CommandLowerMem( Abc_Frame_t * pAbc, int argc, char ** argv )
     Ret = 0;
     goto done;
 usage:
-    Abc_Print(-2, "usage: @lower_mem [-M module] [-I path]... [-S max_bits] [-acnh]\n"
+    Abc_Print(-2, "usage: @lower_mem [-M module] [-I path]... [-S max_bits] [-acnvh]\n"
                   "\t         lower selected native arrays to registers and read muxes\n"
                   "\t-M <str> : selected module and hierarchy [default = current top]\n"
                   "\t-I <str> : memory path or instance subtree, relative to selected root\n"
@@ -1846,6 +1901,7 @@ usage:
                   "\t-a       : explicitly select all native memories\n"
                   "\t-c       : toggle multiple writers on one clock [default = no]\n"
                   "\t-n       : preview expansion and unsupported memories\n"
+                  "\t-v       : print phase times and progress\n"
                   "\t-h       : print the command usage\n"
                   "\t         at least one of -I, -S, -a is required\n"
                   "\t         preview and lowering omit trailing words beyond all port addresses\n"
@@ -1857,6 +1913,16 @@ done:
     if (pNew) Sn_ManFree(pNew);
     ABC_FREE(Ctx.cache);
     ABC_FREE(Ctx.matched);
+    if (Ctx.profile)
+    {
+        fprintf(Ctx.profile->out,"%s@lower_mem profile selected=%llu storage_bits=%llu read_register_bits=%llu "
+                "mux_bits=%llu expanded=%llu rebuilt=%llu visits=%llu skipped=%llu excluded=%llu multi_writer=%llu\n",sn_profile_prefix(Ctx.profile),
+                (unsigned long long)Ctx.memories,(unsigned long long)Ctx.storage_bits,
+                (unsigned long long)Ctx.read_reg_bits,(unsigned long long)Ctx.mux_bits,
+                (unsigned long long)Ctx.expanded,(unsigned long long)Ctx.rebuilt,(unsigned long long)Ctx.visits,
+                (unsigned long long)Ctx.skipped,(unsigned long long)Ctx.excluded,(unsigned long long)Ctx.multi);
+        sn_profile_finish(Ctx.profile,Ret == 0);
+    }
     Vec_PtrFree(vPaths);
     return Ret;
 }
@@ -1955,16 +2021,23 @@ static int Sn_CommandMapFf( Abc_Frame_t * pAbc, int argc, char ** argv )
     sn_library_t * pLibrary;
     uint8_t * pTargets;
     sn_ff_map_stats_t Stats;
-    int c, fInfo = 0, fDiscardInit = 0, fExclusive = 0, fAsyncLoad = 0, Success;
+    sn_ff_map_profile_t Profile = {0};
+    sn_profile_t Timer;
+    abctime Begin, Selected, Copied, Mapped, Checked;
+    int c, fVerbose = 0, fInfo = 0, fDiscardInit = 0, fExclusive = 0, fAsyncLoad = 0, Success;
     Extra_UtilGetoptReset();
-    while ( (c = Extra_UtilGetopt(argc, argv, "dilmh")) != EOF )
+    while ( (c = Extra_UtilGetopt(argc, argv, "dilmvh")) != EOF )
         if ( c == 'i' ) fInfo ^= 1;
+        else if ( c == 'v' ) fVerbose ^= 1;
         else if ( c == 'd' ) fDiscardInit ^= 1;
         else if ( c == 'm' ) fExclusive ^= 1;
         else if ( c == 'l' ) fAsyncLoad ^= 1;
         else goto usage;
-    if ( argc != globalUtilOptind || (fInfo && (fDiscardInit || fExclusive || fAsyncLoad)) ) goto usage;
+    if ( argc != globalUtilOptind || (fInfo && (fDiscardInit || fExclusive || fAsyncLoad || fVerbose)) ) goto usage;
     if ( !Sn_CommandCheckDesign(pAbc) ) return 1;
+    Profile.monitor = Sn_ProfileStart(&Timer,pAbc,"@map_ff",fVerbose);
+    fVerbose = Profile.monitor != NULL;
+    Begin = fVerbose ? Timer.start : 0;
     p = Sn_AbcGetMan(pAbc);
     pLibrary = p->pDesign->library;
     if ( !pLibrary || !p->TargetModels.size )
@@ -2020,11 +2093,16 @@ static int Sn_CommandMapFf( Abc_Frame_t * pAbc, int argc, char ** argv )
         ABC_FREE(pTargets);
         return 0;
     }
+    Selected = fVerbose ? Abc_ClockHr() : 0;
     pWork = Sn_ManDup(p);
     if ( !pWork ) { ABC_FREE(pTargets); return 1; }
-    Success = sn_design_map_ff_internal(pWork->pDesign, pWork->Top, pTargets, fDiscardInit != 0,
-                                        fExclusive != 0, fAsyncLoad != 0, &Stats, pAbc->Err) &&
-              sn_design_check(pWork->pDesign, pAbc->Err, false);
+    Profile.now = Sn_ProfileTimeNs;
+    Copied = fVerbose ? Abc_ClockHr() : 0;
+    Success = sn_design_map_ff_profile(pWork->pDesign, pWork->Top, pTargets, fDiscardInit != 0,
+                                       fExclusive != 0, fAsyncLoad != 0, &Stats, pAbc->Err, fVerbose ? &Profile : NULL);
+    Mapped = fVerbose ? Abc_ClockHr() : 0;
+    Success = Success && sn_design_check(pWork->pDesign, pAbc->Err, false);
+    Checked = fVerbose ? Abc_ClockHr() : 0;
     ABC_FREE(pTargets);
     if ( !Success )
     {
@@ -2033,6 +2111,26 @@ static int Sn_CommandMapFf( Abc_Frame_t * pAbc, int argc, char ** argv )
     }
     Sn_ManAdvanceRevision(pWork);
     Sn_AbcUpdateMan(pAbc, pWork);
+    if ( fVerbose )
+    {
+        abctime End = Abc_ClockHr();
+        abctime Other = Mapped - Copied - Profile.library - Profile.candidates - Profile.traversal -
+                        Profile.construct - Profile.reconnect - Profile.compact - Profile.replace;
+        fprintf( pAbc->Out, "%s@map_ff phases (s) targets=%.6f copy=%.6f library=%.6f candidates=%.6f "
+                 "traversal=%.6f construct=%.6f reconnect=%.6f compact=%.6f replace=%.6f "
+                 "other=%.6f check=%.6f install=%.6f total=%.6f\n",
+                 sn_profile_prefix(Profile.monitor), (Selected-Begin)*1e-9, (Copied-Selected)*1e-9, Profile.library*1e-9, Profile.candidates*1e-9,
+                 Profile.traversal*1e-9, Profile.construct*1e-9, Profile.reconnect*1e-9, Profile.compact*1e-9,
+                 Profile.replace*1e-9, Other*1e-9, (Checked-Mapped)*1e-9, (End-Checked)*1e-9, (End-Begin)*1e-9 );
+        if ( Stats.modules )
+            fprintf( pAbc->Out, "%s@map_ff profile   slowest definition m%u took %.6f s including reconstruction.\n",
+                     sn_profile_prefix(Profile.monitor), Profile.slowest_module, Profile.slowest*1e-9 );
+        if ( Timer.compact )
+            fprintf(pAbc->Out,"[snprofile] @map_ff modules=%zu registers=%zu bits=%zu latches=%zu "
+                    "discarded_init_bits=%zu exclusive_bits=%zu async_load_bits=%zu\n",
+                    Stats.modules,Stats.registers,Stats.bits,Stats.latches,Stats.discarded_init_bits,
+                    Stats.exclusive_bits,Stats.async_load_bits);
+    }
     Abc_Print(1, "Sequential cell mapping: %zu modules, %zu registers, %zu bits (%zu latch bits); "
                 "%zu clock/gate pin inversions, %zu verified inactive async ties.\n",
                 Stats.modules, Stats.registers, Stats.bits, Stats.latches, Stats.clock_inversions, Stats.inactive_ties);
@@ -2048,7 +2146,7 @@ static int Sn_CommandMapFf( Abc_Frame_t * pAbc, int argc, char ** argv )
                     Stats.async_load_bits);
     return 0;
 usage:
-    Abc_Print(-2, "usage: @map_ff [-dlm | -i] [-h]\n"
+    Abc_Print(-2, "usage: @map_ff [-dlmv | -i] [-h]\n"
                  "\t        maps native FF/latch bits or leaves the design unchanged on failure\n"
                  "\t-d    : toggle discarding initialization for physical evaluation only [default = no]\n"
                  "\t        discarding initialization can change behavior\n"
@@ -2056,6 +2154,7 @@ usage:
                  "\t        data must be stable before and throughout reset, even between clock edges\n"
                  "\t-m    : toggle assuming mutually exclusive async set and reset [default = no]\n"
                  "\t        All dual async controls require -m. ABC does not verify non-overlap.\n"
+                 "\t-v    : toggle phase timing and slowest definition [default = no]\n"
                  "\t-i    : survey selected sequential cells without changing the design\n"
                  "\t-h    : print the command usage\n");
     return 1;
@@ -2526,6 +2625,8 @@ static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
     Gia_Man_t * pGia;
     Sn_GiaResult_t Result;
     Sn_GiaProfile_t Profile;
+    sn_profile_t Timer, * monitor;
+    const char * profileName;
     sn_blast_boundary_t Boundary;
     abctime clkNames;
     sn_blast_options_t Options = sn_blast_default_options();
@@ -2540,7 +2641,7 @@ static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
     char * pModuleName = NULL, * pConstraints = NULL;
     sn_module_id_t BlastModule;
     int c, fVerbose = 0, nNonCanonical = 0, nDuplicates = 0, fAbstract = 0, fStateActions = 0, fZero = 0, fMacros = 0, fNamedStates = 0, fOrdinaryOptions = 0;
-    int ResetMode = 0;
+    int ResetMode = 0, fReuse = 0;
     // Header-level blast diagnostics go to stderr. Finish buffered @ps output
     // before any such diagnostic so redirected logs do not interleave mid-line.
     fflush( pAbc->Out );
@@ -2548,7 +2649,7 @@ static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
         fflush( stdout );
     Options.mode = SN_BLAST_SEQ;
     Extra_UtilGetoptReset();
-    while ( (c = Extra_UtilGetopt(argc, argv, fContext ? "Mctpfsvh" : "MABIVRENaqzuctdbrpfnvh")) != EOF )
+    while ( (c = Extra_UtilGetopt(argc, argv, fContext ? "Mctpfsvh" : "MABIVRENaqzuctdbrpfngvh")) != EOF )
     {
         if ( strchr("cdbrpfn", c) ) fOrdinaryOptions = 1;
         switch ( c )
@@ -2625,6 +2726,9 @@ static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
         case 'n':
             Options.simple_aig = !Options.simple_aig;
             break;
+        case 'g':
+            fReuse ^= 1;
+            break;
         case 'v':
             fVerbose ^= 1;
             break;
@@ -2635,6 +2739,12 @@ static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
     }
     if ( argc != globalUtilOptind )
         goto usage;
+    if (fReuse && (fVerification || fAbstract || fStateActions || Options.simple_aig))
+    {
+        Abc_Print( -1, "@blast -g cannot be combined with %s.\n", Options.simple_aig ? "-n" :
+                   fAbstract ? "-a" : fStateActions ? "-q" : "verification extraction (-V, -A, -B or -I)" );
+        goto usage;
+    }
     if (fVerification)
     {
         if (fOrdinaryOptions || fAbstract || fStateActions || ResetMode || fZero || fMacros || fNamedStates ||
@@ -2673,8 +2783,16 @@ static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
         return Sn_CommandClockBlast(pAbc, p, BlastModule, fStateActions || Options.mode == SN_BLAST_TRANSITION,
                                    fZero, fMacros, fNamedStates, fStateActions, ResetMode, fVerbose, pConstraints);
     sn_blast_boundary_init(&Boundary);
-    if ( fVerbose ) Sn_GiaProfileStart( &Options, &Profile );
+    monitor = Sn_ProfileStart(&Timer,pAbc,fContext ? "@blast2" : "@blast",fVerbose);
+    fVerbose = monitor != NULL;
+    profileName = monitor && monitor->compact ? (fContext ? "[snprofile] @blast2" : "[snprofile] @blast") : argv[0];
+    if ( monitor )
+    {
+        Sn_GiaProfileStart( &Options, &Profile );
+        Profile.monitor = monitor;
+    }
     pGia = fContext ? Sn_DesignToGia2(p->pDesign, BlastModule, &Options, &Boundary, &Result, &Report)
+                    : fReuse ? Sn_DesignToGiaCached(p->pDesign, BlastModule, &Options, &Boundary, &Result)
                     : Sn_DesignToGia(p->pDesign, BlastModule, &Options, &Boundary, &Result);
     if ( fVerbose ) Sn_GiaProfileStop( &Options );
     if ( pGia == NULL )
@@ -2716,19 +2834,24 @@ static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
                        (unsigned long long)Report.operators, (unsigned long long)Report.trials,
                        (unsigned long long)Report.changes, Report.reference_depth, Report.final_depth );
         Abc_Print( 1, "%s phases: %s = %.3f s (%llu ANDs)  %s = %.3f s (%d ANDs)  names = %.3f s.\n",
-                   argv[0], Options.simple_aig ? "MiniAIG" : "GIA build",
+                   profileName, Options.simple_aig ? "MiniAIG" : "GIA build",
                    (double)Result.BlastTime / CLOCKS_PER_SEC, (unsigned long long)Result.MiniAnds,
                    Options.simple_aig ? "GIA import" : "cleanup",
                    (double)Result.ImportTime / CLOCKS_PER_SEC, Gia_ManAndNum(Abc_FrameReadGia(pAbc)),
                    (double)clkNames / CLOCKS_PER_SEC );
         if ( fContext )
-            fprintf( pAbc->Out, "@blast2 reference = %.6f s (included in build, excluded from selection profile).\n",
-                     Report.reference_ns * 1e-9 );
+            fprintf( pAbc->Out, "%s reference = %.6f s (included in build, excluded from selection profile).\n",
+                     profileName, Report.reference_ns * 1e-9 );
         else if ( !Options.simple_aig )
-            fprintf( pAbc->Out, "@blast hash   %llu lookups, %llu hits, %llu new ANDs.\n",
-                     (unsigned long long)(Profile.HashHits + Profile.HashMisses),
+            fprintf( pAbc->Out, "%s hash   %llu lookups, %llu hits, %llu new ANDs.\n",
+                     profileName, (unsigned long long)(Profile.HashHits + Profile.HashMisses),
                      (unsigned long long)Profile.HashHits, (unsigned long long)Profile.HashMisses );
-        Sn_BlastPrintProfile( pAbc->Out, argv[0], &Profile );
+        if ( fReuse )
+            fprintf( pAbc->Out, "%s cache  %u reachable definitions, %u cached GIAs, %llu instances, "
+                     "%llu replays, %llu identical bindings, %u constant-specialized GIAs. Operator profile covers the final GIA only.\n",
+                     profileName, Result.Definitions, Result.Templates, (unsigned long long)Result.Instances,
+                     (unsigned long long)Result.Replays, (unsigned long long)Result.Matches, Result.Specializations );
+        Sn_BlastPrintProfile( pAbc->Out, profileName, &Profile );
         if ( nNonCanonical || nDuplicates )
             Abc_Print( 1, "%s names: %d boundary bit(s) have non-canonical names and %d received a #n suffix; "
                           "name-based matching of these bits across @put is unreliable.\n",
@@ -2753,9 +2876,9 @@ usage:
         Abc_Print( -2, "\t-h       : print the command usage\n" );
         return 1;
     }
-    Abc_Print( -2, "usage: @blast [-M module] [-ctdbrpfnaqNuzvh] [-R pin=0,pin=1] [-E reset|asserted]\n" );
+    Abc_Print( -2, "usage: @blast [-M module] [-ctdbrpfngaqNuzvh] [-R pin=0,pin=1] [-E reset|asserted]\n" );
     Abc_Print( -2, "\t         derives a flat AIG directly from the hierarchical SN design\n" );
-    Abc_Print( -2, "       ordinary extraction: @blast [-M module] [-ctdbrpfnv]\n" );
+    Abc_Print( -2, "       ordinary extraction: @blast [-M module] [-ctdbrpfv] [-n | -g]\n" );
     Abc_Print( -2, "       positional CEC: @blast [-M module] [-V] [-B module]... [-I top/path]... [-A mem|mul]...\n" );
     Abc_Print( -2, "\t-V      : verification extraction, retaining raw state polarity; implied by -A/-B/-I\n" );
     Abc_Print( -2, "       @blast -a [-M module] [-t | -z] [-uNv] [-R pin=0,pin=1]\n" );
@@ -2781,6 +2904,7 @@ usage:
     Abc_Print( -2, "\t-p      : expand mapped memory, DSP, and carry primitives for verification\n" );
     Abc_Print( -2, "\t-f      : cut Liberty FFs, multi-state cells, state tables and cells missing output functions\n" );
     Abc_Print( -2, "\t-n      : toggle building an AIG without structural hashing or constant propagation [default = no]\n" );
+    Abc_Print( -2, "\t-g      : toggle bottom-up GIA reuse for repeated module definitions [default = no]\n" );
     Abc_Print( -2, "\t-v      : print operator ANDs and runtime in ordinary mode, per-bit identity/phase in analysis modes\n" );
     Abc_Print( -2, "\t-h      : print the command usage\n" );
     return 1;
@@ -2802,10 +2926,11 @@ static void Sn_MioBindingsFree( Sn_MioBindings_t * p )
     ABC_FREE( p );
 }
 
-static Sn_MioBindings_t * Sn_MioBindingsStart( sn_library_t * pLibrary, Mio_Library_t * pMio )
+static Sn_MioBindings_t * Sn_MioBindingsStart( sn_library_t * pLibrary, Mio_Library_t * pMio, int fNewLibrary )
 {
     Sn_MioBindings_t * p = ABC_CALLOC( Sn_MioBindings_t, 1 );
     Mio_Gate_t * pGate;
+    int Index = 0;
     if ( !p || !pMio || !sn_library_compile(pLibrary) )
     {
         ABC_FREE( p );
@@ -2818,9 +2943,12 @@ static Sn_MioBindings_t * Sn_MioBindingsStart( sn_library_t * pLibrary, Mio_Libr
         ABC_FREE( p );
         return NULL;
     }
+    // Validate initial cell IDs at import. Mapping renumbers roots and assigns
+    // -1 to the remaining gates. Save bindings in library traversal order for
+    // sn_ntk_gates_init(), which indexes them by gate pointer before mapping.
     Mio_LibraryForEachGate( pMio, pGate )
     {
-        int Id = Mio_GateReadCell(pGate);
+        int Id = fNewLibrary ? Mio_GateReadCell(pGate) : Index++;
         if ( Id < 0 || (unsigned)Id >= p->Count || p->pEntries[Id].kind != SN_MIO_UNBOUND ||
              !sn_mio_bind_gate(pLibrary, pGate, &p->pEntries[Id]) )
         {
@@ -2834,7 +2962,7 @@ static Sn_MioBindings_t * Sn_MioBindingsStart( sn_library_t * pLibrary, Mio_Libr
     return p;
 }
 
-static int Sn_ReadLibPaths( Abc_Frame_t * pAbc, int nFiles, char ** pFiles, int fMulti )
+static int Sn_ReadLibPaths( Abc_Frame_t * pAbc, int nFiles, char ** pFiles, int fMulti, sn_profile_t * monitor )
 {
     extern Vec_Str_t * Abc_SclProduceGenlibStrSimple( SC_Lib * p );
     Sn_Man_t * p;
@@ -2876,6 +3004,8 @@ static int Sn_ReadLibPaths( Abc_Frame_t * pAbc, int nFiles, char ** pFiles, int 
     for ( int Arg = 0; Arg < nFiles; ++Arg )
     {
         uint32_t Reuse = SN_LIB_NONE;
+        sn_profile_progress(monitor,"load","files",Arg,nFiles);
+        sn_profile_phase(monitor,"parse");
         int Binary = sn_lib_is_binary_file(pFiles[Arg]);
         pModel = sn_lib_load_any(pFiles[Arg]);
         if ( !sn_lib_ok(pModel) )
@@ -2898,7 +3028,8 @@ static int Sn_ReadLibPaths( Abc_Frame_t * pAbc, int nFiles, char ** pFiles, int 
         }
         pTextPaths[Arg] = sn_lib_copy_string(pTextPath);
         if ( !pTextPaths[Arg] ) goto failed;
-        if ( Binary )
+        sn_profile_phase(monitor,"bundle");
+        if ( Binary && !(monitor && monitor->compact) )
             Abc_Print(1, "Binary target %s: verified source size/hash for SCL timing reuse from %s.\n",
                       pFiles[Arg], pTextPath);
         for ( uint32_t i = 0; pBundle && i < pBundle->model_count; ++i )
@@ -2930,6 +3061,8 @@ static int Sn_ReadLibPaths( Abc_Frame_t * pAbc, int nFiles, char ** pFiles, int 
         }
         pTargets[Arg] = Reuse;
     }
+    sn_profile_progress(monitor,"load","files",nFiles,nFiles);
+    sn_profile_phase(monitor,"compile");
     // Prepare all three ABC representations before changing any global handle.
     // This is the preparation part of Abc_SclInstallGenlib, split from its
     // non-transactional global installation so a failure cannot corrupt SN.
@@ -2938,6 +3071,7 @@ static int Sn_ReadLibPaths( Abc_Frame_t * pAbc, int nFiles, char ** pFiles, int 
         Abc_Print(-1, "@read_lib: SN library function compilation failed.\n");
         goto failed;
     }
+    sn_profile_phase(monitor,"filter");
     // Keep unsupported cells in SN for preservation, but do not let the SCL
     // converter offer them as targets which the checked binder cannot consume.
     DontUse.dont_use_list = ABC_ALLOC(char *, pBundle->cell_count);
@@ -2946,11 +3080,13 @@ static int Sn_ReadLibPaths( Abc_Frame_t * pAbc, int nFiles, char ** pFiles, int 
         if ( pBundle->cells[Cell].output_count > 2 || pBundle->cells[Cell].input_count > 16 )
         {
             DontUse.dont_use_list[DontUse.size++] = (char *)sn_library_cell_name(pBundle, Cell);
-            Abc_Print(1, "Excluded mapping target %s (%u inputs, %u outputs): checked binding supports at most 16 inputs and 2 outputs.\n",
+            if ( !(monitor && monitor->compact) ) Abc_Print(1, "Excluded mapping target %s (%u inputs, %u outputs): checked binding supports at most 16 inputs and 2 outputs.\n",
                       sn_library_cell_name(pBundle, Cell), pBundle->cells[Cell].input_count, pBundle->cells[Cell].output_count);
         }
     for ( int Arg = 0; Arg < nFiles; ++Arg )
     {
+        sn_profile_progress(monitor,"scl","files",Arg,nFiles);
+        sn_profile_phase(monitor,"filter");
         uint32_t ModelId = pTargets[Arg];
         const sn_lib_t * pTarget = pBundle->models[ModelId];
         int Duplicate = 0, Eligible = 0;
@@ -2966,7 +3102,7 @@ static int Sn_ReadLibPaths( Abc_Frame_t * pAbc, int nFiles, char ** pFiles, int 
                 ++Eligible;
         if ( !Eligible )
         {
-            Abc_Print(1, "Target %s contributes interfaces only (no eligible combinational cells).\n", pFiles[Arg]);
+            if ( !(monitor && monitor->compact) ) Abc_Print(1, "Target %s contributes interfaces only (no eligible combinational cells).\n", pFiles[Arg]);
             continue;
         }
         if ( pFirstTarget &&
@@ -2994,6 +3130,7 @@ static int Sn_ReadLibPaths( Abc_Frame_t * pAbc, int nFiles, char ** pFiles, int 
             Abc_Print(-1, "Unsupported explicit Liberty time/load units in %s.\n", pFiles[Arg]);
             goto failed;
         }
+        sn_profile_phase(monitor,"scl");
         SC_Lib * pNext = Abc_SclReadLiberty(pTextPaths[Arg], 0, 0, DontUse, !fMulti);
         if ( !pNext )
         {
@@ -3017,6 +3154,7 @@ static int Sn_ReadLibPaths( Abc_Frame_t * pAbc, int nFiles, char ** pFiles, int 
                 Abc_Print(0, "Nominal voltages differ: %s (%g V) and %s (%g V).\n",
                           pFirstTarget->path, pScl->nom_voltage, pTarget->path, pNext->nom_voltage);
             }
+            sn_profile_phase(monitor,"merge");
             pMerged = Abc_SclMergeLibraries(pScl, pNext, 0);
             Abc_SclLibFree(pNext);
             if ( !pMerged )
@@ -3028,6 +3166,8 @@ static int Sn_ReadLibPaths( Abc_Frame_t * pAbc, int nFiles, char ** pFiles, int 
             pScl = pMerged;
         }
     }
+    sn_profile_progress(monitor,"scl","files",nFiles,nFiles);
+    sn_profile_phase(monitor,"genlib");
     if ( !pScl || Abc_SclLibClassNum(pScl) < 3 )
     {
         Abc_Print(-1, "@read_lib: the target library has too few cell classes (%d).\n", pScl ? Abc_SclLibClassNum(pScl) : 0);
@@ -3052,17 +3192,21 @@ static int Sn_ReadLibPaths( Abc_Frame_t * pAbc, int nFiles, char ** pFiles, int 
     {
         Vec_Str_t * pText = Abc_SclProduceGenlibStrSimple(pScl);
         Vec_Str_t * pText2 = Vec_StrDup(pText);
+        sn_profile_phase(monitor,"mio");
         pMio = Mio_LibraryRead(pFiles[0], Vec_StrArray(pText), NULL, 0, 0);
+        sn_profile_phase(monitor,"amap");
         pAmap = Amap_LibReadAndPrepare(pFiles[0], Vec_StrArray(pText2), 0, 0);
         Vec_StrFree(pText);
         Vec_StrFree(pText2);
     }
-    if ( !pMio || !pAmap || !(pBindings = Sn_MioBindingsStart(pBundle, pMio)) )
+    sn_profile_phase(monitor,"binding");
+    if ( !pMio || !pAmap || !(pBindings = Sn_MioBindingsStart(pBundle, pMio, 1)) )
     {
         Abc_Print(-1, "@read_lib: genlib/binding preparation failed (mio=%d amap=%d).\n", pMio != NULL, pAmap != NULL);
         goto failed;
     }
     Sn_MioBindingsFree(pBindings);
+    sn_profile_phase(monitor,"install");
     if ( Abc_FrameReadLibSuper() )
         Map_SuperLibFree((Map_SuperLib_t *)Abc_FrameReadLibSuper());
     Abc_FrameSetLibSuper(NULL);
@@ -3097,6 +3241,9 @@ static int Sn_ReadLibPaths( Abc_Frame_t * pAbc, int nFiles, char ** pFiles, int 
     ABC_FREE(pTargets);
     for ( int i = 0; i < nFiles; ++i ) ABC_FREE(pTextPaths[i]);
     ABC_FREE(pTextPaths);
+    if ( monitor )
+        fprintf(monitor->out,"%s@read_lib profile files=%d cells=%u excluded=%d outputs=%d\n",
+            sn_profile_prefix(monitor),nFiles,pBundle->cell_count,DontUse.size,Mio_LibraryReadGateNum(pMio));
     Abc_Print( 1, "Bound SN library: %u cells; target uses %d genlib outputs (%s).\n",
                pBundle->cell_count, Mio_LibraryReadGateNum(pMio), fMulti ? "twins enabled" : "single-output" );
     return 0;
@@ -3159,11 +3306,13 @@ static int Sn_ReadLibList( Vec_Ptr_t * vPaths, const char * pName )
 static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
 {
     Vec_Ptr_t * vPaths = Vec_PtrAlloc(8);
-    int c, fMulti = 0, Status = 1;
+    int c, fMulti = 0, fVerbose = 0, Status = 1;
+    sn_profile_t Timer, * monitor;
     Extra_UtilGetoptReset();
-    while ( (c = Extra_UtilGetopt(argc, argv, "mf:h")) != EOF )
+    while ( (c = Extra_UtilGetopt(argc, argv, "mvf:h")) != EOF )
     {
         if ( c == 'm' ) fMulti ^= 1;
+        else if ( c == 'v' ) fVerbose ^= 1;
         else if ( c == 'f' )
         {
             if ( !Sn_ReadLibList(vPaths, globalUtilOptarg) )
@@ -3175,13 +3324,16 @@ static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
         Vec_PtrPush(vPaths, Abc_UtilStrsav(argv[i]));
     if ( !Vec_PtrSize(vPaths) )
         goto usage;
-    Status = Sn_ReadLibPaths(pAbc, Vec_PtrSize(vPaths), (char **)Vec_PtrArray(vPaths), fMulti);
+    monitor = Sn_ProfileStart(&Timer,pAbc,"@read_lib",fVerbose);
+    Status = Sn_ReadLibPaths(pAbc, Vec_PtrSize(vPaths), (char **)Vec_PtrArray(vPaths), fMulti, monitor);
+    sn_profile_finish(monitor,Status == 0);
     goto done;
 usage:
-    Abc_Print( -2, "usage: @read_lib [-m] [-f list.txt] [file.lib | file.lib.gz | file.snlib ...]\n" );
+    Abc_Print( -2, "usage: @read_lib [-mv] [-f list.txt] [file.lib | file.lib.gz | file.snlib ...]\n" );
     Abc_Print( -2, "\tloads and checks a single-output mapping target, retaining parser-order SN cell IDs\n" );
     Abc_Print( -2, "\t-f adds paths relative to the working directory, one per line (# for comments)\n" );
     Abc_Print( -2, "\t-m enables two-output mapping cells with checked physical pin correspondence\n" );
+    Abc_Print( -2, "\t-v prints load, compilation, conversion, binding and installation times\n" );
     Abc_Print( -2, "\tbinary targets require their recorded text source with matching byte size and hash\n" );
 done:
     Vec_PtrFreeFree(vPaths);
@@ -3194,6 +3346,7 @@ extern Abc_Ntk_t * Abc_NtkFromCellMappedGiaShared( Gia_Man_t * pGia );
 typedef struct Sn_MapCellContext_t_
 {
     FILE * pProgress;
+    int    fProfile;
     int    Mapper;
     uint64_t nGiaAnds;
     abctime Import, Map, Network;
@@ -3201,21 +3354,23 @@ typedef struct Sn_MapCellContext_t_
 
 static Abc_Ntk_t * Sn_MapCellPartition( void * pContext, sn_module_id_t Module, const char * pName, Mini_Aig_t * pMini )
 {
-    extern Gia_Man_t * Gia_ManFromMiniAig( Mini_Aig_t *, Vec_Int_t **, int );
     extern void Nf_ManSetDefaultPars( Jf_Par_t * );
     extern Gia_Man_t * Nf_ManPerformMapping( Gia_Man_t *, Jf_Par_t * );
     Sn_MapCellContext_t * pCtx = (Sn_MapCellContext_t *)pContext;
-    abctime Begin = pCtx->pProgress ? Abc_ClockHr() : 0, StartMap = 0, StopMap = 0;
+    abctime Begin = pCtx->fProfile ? Abc_ClockHr() : 0, StartMap = 0, StopMap = 0;
     Gia_Man_t * pGia = Gia_ManFromMiniAig(pMini, NULL, 0), * pMapped;
     Abc_Ntk_t * pNtk = NULL;
     Jf_Par_t Pars;
     char Name[64];
     FILE * pProgress = pCtx->pProgress;
     abctime Started = Abc_Clock();
-    if ( pProgress )
+    if ( pCtx->fProfile )
     {
         pCtx->Import += Abc_ClockHr() - Begin;
         if ( pGia ) pCtx->nGiaAnds += Gia_ManAndNum(pGia);
+    }
+    if ( pProgress )
+    {
         fprintf(pProgress, "@map_cell module %u %s: %d ANDs, %d inputs, %d outputs\n",
                 Module, pName, Mini_AigAndNum(pMini), Mini_AigPiNum(pMini), Mini_AigPoNum(pMini));
         fflush(pProgress);
@@ -3233,7 +3388,7 @@ static Abc_Ntk_t * Sn_MapCellPartition( void * pContext, sn_module_id_t Module, 
         sn_map_cell_port_name(Name, sizeof(Name), true, i);
         Vec_PtrPush(pGia->vNamesOut, Abc_UtilStrsav(Name));
     }
-    if ( pProgress ) StartMap = Abc_ClockHr();
+    if ( pCtx->fProfile ) StartMap = Abc_ClockHr();
     if ( pCtx->Mapper == 2 )
     {
         // The defaults of &nf2.
@@ -3260,7 +3415,7 @@ static Abc_Ntk_t * Sn_MapCellPartition( void * pContext, sn_module_id_t Module, 
         Nf_ManSetDefaultPars(&Pars);
         pMapped = Nf_ManPerformMapping(pGia, &Pars);
     }
-    if ( pProgress ) StopMap = Abc_ClockHr();
+    if ( pCtx->fProfile ) StopMap = Abc_ClockHr();
     if ( pMapped && Gia_ManHasCellMapping(pMapped) )
     {
         pNtk = Abc_NtkFromCellMappedGiaShared(pMapped);
@@ -3286,10 +3441,13 @@ static Abc_Ntk_t * Sn_MapCellPartition( void * pContext, sn_module_id_t Module, 
     }
     if ( pMapped && pMapped != pGia ) Gia_ManStop(pMapped);
     Gia_ManStop(pGia);
-    if ( pProgress )
+    if ( pCtx->fProfile )
     {
         pCtx->Map += StopMap - StartMap;
         pCtx->Network += Abc_ClockHr() - StopMap;
+    }
+    if ( pProgress )
+    {
         fprintf(pProgress, "@map_cell module %u mapper %s in %.2f s\n", Module, pNtk ? "finished" : "failed",
                 (double)(Abc_Clock() - Started) / CLOCKS_PER_SEC);
         fflush(pProgress);
@@ -3304,12 +3462,16 @@ static int Sn_CommandMapCell( Abc_Frame_t * pAbc, int argc, char ** argv )
     sn_map_cell_stats_t Stats;
     Sn_MapCellContext_t Context = {0};
     sn_map_cell_profile_t Profile;
+    sn_profile_t Timer, * monitor;
+    const char * prefix;
     const char * pReason = NULL;
-    int c, fVerbose = 0, Mapper = 1, fOk;
-    abctime Started, Begin, Prepared, Checked;
+    int c, fVerbose = 0, fConstants = 0, fReuse = 0, Mapper = 1, fOk;
+    abctime Started, Begin, Binding, Bound, Prepared, Checked;
     Extra_UtilGetoptReset();
-    while ( (c = Extra_UtilGetopt(argc, argv, "Nvh")) != EOF )
+    while ( (c = Extra_UtilGetopt(argc, argv, "Ncrvh")) != EOF )
         if (c == 'v') fVerbose ^= 1;
+        else if ( c == 'c' ) fConstants ^= 1;
+        else if ( c == 'r' ) fReuse ^= 1;
         else if ( c == 'N' )
         {
             const char * pArg = globalUtilOptind < argc ? argv[globalUtilOptind++] : "";
@@ -3319,7 +3481,10 @@ static int Sn_CommandMapCell( Abc_Frame_t * pAbc, int argc, char ** argv )
         else goto usage;
     if ( argc != globalUtilOptind ) goto usage;
     if ( !Sn_CommandCheckDesign(pAbc) ) return 1;
-    Begin = fVerbose ? Abc_ClockHr() : 0;
+    monitor = Sn_ProfileStart(&Timer,pAbc,"@map_cell",fVerbose);
+    prefix = sn_profile_prefix(monitor);
+    fVerbose = monitor != NULL;
+    Begin = fVerbose ? Timer.start : 0;
     p = Sn_AbcGetMan(pAbc);
     if ( !p->pDesign->library || !p->TargetModels.size || !p->TargetGenlibSignature ||
          p->TargetGenlibSignature != Sn_GenlibSignature((Mio_Library_t *)Abc_FrameReadLibGen()) )
@@ -3327,17 +3492,21 @@ static int Sn_CommandMapCell( Abc_Frame_t * pAbc, int argc, char ** argv )
         Abc_Print(-1, "@map_cell requires a checked @read_lib mapping target.\n");
         return 1;
     }
-    pBindings = Sn_MioBindingsStart(p->pDesign->library, (Mio_Library_t *)Abc_FrameReadLibGen());
+    Binding = fVerbose ? Abc_ClockHr() : 0;
+    pBindings = Sn_MioBindingsStart(p->pDesign->library, (Mio_Library_t *)Abc_FrameReadLibGen(), 0);
     if ( !pBindings ) return 1;
-    Sn_MioBindingsFree(pBindings);
+    Bound = fVerbose ? Abc_ClockHr() : 0;
     pWork = Sn_ManDup(p);
-    if ( !pWork ) return 1;
-    Context.pProgress = fVerbose ? pAbc->Out : NULL;
+    if ( !pWork ) { Sn_MioBindingsFree(pBindings); return 1; }
+    Context.pProgress = monitor && !monitor->compact ? pAbc->Out : NULL;
+    Context.fProfile = fVerbose;
     Context.Mapper = Mapper;
     Started = Abc_Clock();
     Prepared = fVerbose ? Abc_ClockHr() : 0;
-    fOk = sn_design_map_cell_hierarchy_profile(pWork->pDesign, pWork->Top, (Mio_Library_t *)Abc_FrameReadLibGen(),
-            Sn_MapCellPartition, &Context, &Stats, &pReason, fVerbose ? &Profile : NULL);
+    fOk = sn_design_map_cell_hierarchy_bound(pWork->pDesign, pWork->Top, (Mio_Library_t *)Abc_FrameReadLibGen(),
+            Sn_MapCellPartition, &Context, &Stats, &pReason, fVerbose ? &Profile : NULL, fConstants, fReuse, Context.pProgress,
+            pBindings->pEntries, monitor);
+    Sn_MioBindingsFree(pBindings);
     Checked = fVerbose ? Abc_ClockHr() : 0;
     if ( !fOk || !sn_design_check(pWork->pDesign, pAbc->Err, false) )
     {
@@ -3353,17 +3522,36 @@ static int Sn_CommandMapCell( Abc_Frame_t * pAbc, int argc, char ** argv )
         abctime End = Abc_ClockHr();
         abctime Other = Checked - Prepared - Profile.blast - Profile.fold - Profile.rebuild
                         - Context.Import - Context.Map - Context.Network;
-        fprintf( pAbc->Out, "@map_cell phases (s) setup=%.6f blast=%.6f fold=%.6f import=%.6f mapper=%.6f "
-                 "network=%.6f rebuild=%.6f other=%.6f install=%.6f total=%.6f\n",
+        fprintf( pAbc->Out, "%s@map_cell phases (s) setup=%.6f blast=%.6f fold=%.6f import=%.6f mapper=%.6f "
+                 "network=%.6f rebuild=%.6f other=%.6f install=%.6f total=%.6f\n", prefix,
                  (Prepared-Begin)*1e-9, Profile.blast*1e-9, Profile.fold*1e-9, Context.Import*1e-9,
                  Context.Map*1e-9, Context.Network*1e-9, Profile.rebuild*1e-9, Other*1e-9,
                  (End-Checked)*1e-9, (End-Begin)*1e-9 );
-        fprintf( pAbc->Out, "@map_cell profile   %llu cleaned GIA ANDs over %u mapped definitions.\n",
-                 (unsigned long long)Context.nGiaAnds, Stats.mapped_modules );
+        fprintf( pAbc->Out, "%s@map_cell profile   binding=%.6f s copy=%.6f s in setup.\n", prefix,
+                 (Bound-Binding)*1e-9, (Prepared-Bound)*1e-9 );
+        fprintf( pAbc->Out, "%s@map_cell profile   gate_index=%.6f s in other, construct=%.6f s replace=%.6f s in rebuild.\n", prefix,
+                 Profile.index*1e-9, Profile.construct*1e-9, Profile.replace*1e-9 );
+        if ( fConstants || fReuse )
+            fprintf( pAbc->Out, "%s@map_cell profile   time within other (s): port_constants=%.6f structural_classes=%.6f\n", prefix,
+                     Profile.constants*1e-9, Profile.classes*1e-9 );
+        fprintf( pAbc->Out, "%s@map_cell profile   %llu cleaned GIA ANDs over %u mapped definitions.\n", prefix,
+                 (unsigned long long)(Context.nGiaAnds + Stats.reused_ands), Stats.mapped_modules );
         if ( Stats.mapped_modules )
-            fprintf( pAbc->Out, "@map_cell profile   slowest definition m%u took %.6f s including reconstruction.\n",
+            fprintf( pAbc->Out, "%s@map_cell profile   slowest definition m%u took %.6f s including reconstruction.\n", prefix,
                      Profile.slowest_module, Profile.slowest*1e-9 );
     }
+    if ( fConstants )
+        Abc_Print(1, "%s@map_cell profile   hierarchy constants: %llu input bits, %llu output bits.\n", prefix,
+                  (unsigned long long)Stats.constant_inputs, (unsigned long long)Stats.constant_outputs);
+    if ( fReuse )
+        Abc_Print(1, "%s@map_cell profile   %u mapper calls, %u reused definitions (%llu cleaned ANDs).\n", prefix,
+                  Stats.mapped_modules - Stats.reused_modules, Stats.reused_modules,
+                  (unsigned long long)Stats.reused_ands);
+    if ( monitor && monitor->compact )
+        fprintf(pAbc->Out,"[snprofile] @map_cell definitions=%u primitives=%u empty=%u input_ANDs=%llu "
+                "mapping_ANDs=%llu cells=%llu loop_bits=%llu\n",Stats.mapped_modules,Stats.primitive_modules,
+                Stats.empty_modules,(unsigned long long)Stats.input_ands,(unsigned long long)Stats.mapping_ands,
+                (unsigned long long)Stats.output_cells,(unsigned long long)Stats.constant_loop_bits);
     Abc_Print(1, "Cell hierarchy: %u mapped definitions, %u primitives, %u empty; %llu input ANDs, "
                 "%llu cell owners. Time = %.2f s. Mapping ANDs = %llu; constant loop bits = %llu.\n", Stats.mapped_modules, Stats.primitive_modules,
                 Stats.empty_modules, (unsigned long long)Stats.input_ands,
@@ -3371,12 +3559,15 @@ static int Sn_CommandMapCell( Abc_Frame_t * pAbc, int argc, char ** argv )
                 (unsigned long long)Stats.mapping_ands, (unsigned long long)Stats.constant_loop_bits);
     return 0;
 usage:
-    Abc_Print(-2, "usage: @map_cell [-N <num>] [-vh]\n"
+    Abc_Print(-2, "usage: @map_cell [-N <num>] [-crvh]\n"
                  "  Maps each reachable module definition with nf, preserving hierarchy and state/macro cuts.\n"
                  "  Proves wiring-constant loop inputs before mapping; retains all boundary slots.\n"
                  "  Serial in-process mapping; requires @read_lib; leaves ABC workspaces unchanged.\n"
                  "  -N <num> maps with &nf2, &nf3 or &nf4 and its default settings for <num> = 2, 3 or 4 [default = 1, nf].\n"
-                 "  -v prints per-definition progress, phase times and cleaned GIA ANDs.\n");
+                 "  -c propagates proved constants across hierarchy ports [default = no].\n"
+                 "  -r reuses mapping of structurally identical partitions with ordered ports [default = no].\n"
+                 "  -v prints per-definition progress, phase times and cleaned GIA ANDs.\n"
+                 "     set snprofile for phase totals and periodic progress without named definitions.\n");
     return 1;
 }
 
@@ -3416,7 +3607,8 @@ static int Sn_CommandPut( Abc_Frame_t * pAbc, int argc, char ** argv )
     Sn_Man_t * p;
     Gia_Man_t * pGia;
     sn_module_id_t Top;
-    const char * pPutStatus;
+    const char * pPutStatus, * pKind;
+    sn_profile_t Timer, * monitor;
     int c, fVerbose = 0, fNtk = 0;
     Extra_UtilGetoptReset();
     while ( (c = Extra_UtilGetopt(argc, argv, "nvh")) != EOF )
@@ -3440,15 +3632,18 @@ static int Sn_CommandPut( Abc_Frame_t * pAbc, int argc, char ** argv )
         return 1;
     p = Sn_AbcGetMan( pAbc );
     pGia = Abc_FrameReadGia( pAbc );
+    monitor = Sn_ProfileStart(&Timer,pAbc,"@put",fVerbose);
     pPutStatus = fNtk ? Sn_ManPutNtkStatus(p, Abc_FrameReadNtk(pAbc)) : Sn_ManPutStatus(p, pGia);
     if ( strcmp(pPutStatus, "compatible") != 0 )
     {
         Abc_Print( -1, "Cannot @put: %s.\n", pPutStatus );
-        return 1;
+        goto failed;
     }
 
     if ( fNtk )
     {
+        pKind = "main";
+        sn_profile_phase(monitor,"copy");
         sn_design_t * pWork = sn_design_dup(p->pDesign);
         const char * pReason = NULL;
         char Name[64];
@@ -3456,19 +3651,22 @@ static int Sn_CommandPut( Abc_Frame_t * pAbc, int argc, char ** argv )
         if ( !pWork )
         {
             Abc_Print(-1, "Cannot @put -n: design copy failed.\n");
-            return 1;
+            goto failed;
         }
         Suffix = (unsigned)pWork->modules.size;
         do { snprintf(Name, sizeof(Name), "sn_network_mapped_%u", Suffix++); }
         while ( sn_design_find_module(pWork, Name) != SN_INVALID_ID );
-        Top = sn_design_add_mapped_network(pWork, p->BlastModule, Abc_FrameReadNtk(pAbc),
-            (Mio_Library_t *)Abc_FrameReadLibGen(), &p->Boundary, Name, &pReason);
+        sn_profile_phase(monitor,"validate");
+        Top = sn_design_add_mapped_network_impl(pWork, p->BlastModule, Abc_FrameReadNtk(pAbc),
+            (Mio_Library_t *)Abc_FrameReadLibGen(), &p->Boundary, Name, false, &pReason, monitor);
+        sn_profile_phase(monitor,"check");
         if ( Top == SN_INVALID_ID || !sn_design_check(pWork, pAbc->Err, false) )
         {
             Abc_Print(-1, "Cannot @put -n: %s.\n", pReason ? pReason : "reconstructed design is invalid");
             sn_design_destroy(pWork);
-            return 1;
+            goto failed;
         }
+        sn_profile_phase(monitor,"install");
         sn_design_destroy(p->pDesign);
         p->pDesign = pWork;
         if ( fVerbose )
@@ -3483,13 +3681,16 @@ static int Sn_CommandPut( Abc_Frame_t * pAbc, int argc, char ** argv )
         if ( pLibrary == NULL )
         {
             Abc_Print( -1, "The cell-mapped GIA has no current genlib library.\n" );
-            return 1;
+            goto failed;
         }
+        pKind = "cells";
+        sn_profile_phase(monitor,"network");
         pNtk = p->pDesign->library ? Abc_NtkFromCellMappedGiaShared(pGia) : Abc_NtkFromCellMappedGia(pGia, 0);
         if ( !pNtk )
-            return 1;
+            goto failed;
         if ( p->pDesign->library )
         {
+            sn_profile_phase(monitor,"copy");
             sn_design_t * pWork = sn_design_dup(p->pDesign);
             char TemporaryName[64];
             uint32_t Suffix;
@@ -3497,14 +3698,16 @@ static int Sn_CommandPut( Abc_Frame_t * pAbc, int argc, char ** argv )
             {
                 Abc_Print(-1, "Cannot @put: design copy failed.\n");
                 Abc_NtkDelete(pNtk);
-                return 1;
+                goto failed;
             }
             Suffix = (uint32_t)pWork->modules.size;
             do { snprintf(TemporaryName, sizeof(TemporaryName), "sn_gate_mapped_%u", Suffix++); }
             while ( sn_design_find_module(pWork, TemporaryName) != SN_INVALID_ID );
             const char * pReason = NULL;
+            sn_profile_phase(monitor,"validate");
             Top = sn_design_add_mapped_network_impl(pWork, p->BlastModule, pNtk, pLibrary,
-                &p->Boundary, TemporaryName, true, &pReason);
+                &p->Boundary, TemporaryName, true, &pReason, monitor);
+            sn_profile_phase(monitor,"check");
             if ( Top == SN_INVALID_ID )
                 Abc_Print(-1, "Cannot reconstruct mapped cells: %s.\n", pReason);
             if ( Top == SN_INVALID_ID || !sn_design_check(pWork, pAbc->Err, false) )
@@ -3514,6 +3717,7 @@ static int Sn_CommandPut( Abc_Frame_t * pAbc, int argc, char ** argv )
             }
             else
             {
+                sn_profile_phase(monitor,"install");
                 sn_design_destroy(p->pDesign);
                 p->pDesign = pWork;
             }
@@ -3524,19 +3728,21 @@ static int Sn_CommandPut( Abc_Frame_t * pAbc, int argc, char ** argv )
             if ( !vMapping )
             {
                 Abc_NtkDelete(pNtk);
-                return 1;
+                goto failed;
             }
-            Top = sn_design_add_gate_module( p->pDesign, p->BlastModule, Vec_IntArray(vMapping),
+            sn_profile_phase(monitor,"resolve");
+            Top = sn_design_add_gate_module_impl( p->pDesign, p->BlastModule, Vec_IntArray(vMapping),
                                              (size_t)Vec_IntSize(vMapping), &p->Boundary, Sn_GateIdResolver,
-                                             pLibrary, "__sn_gate_mapped" );
+                                             pLibrary, "__sn_gate_mapped", NULL, NULL, false, monitor );
         }
         if ( Top == SN_INVALID_ID )
         {
             Abc_Print( -1, "Cannot @put: the current genlib does not contain every gate used by the mapped GIA.\n" );
             if ( vMapping ) Vec_IntFree( vMapping );
             Abc_NtkDelete( pNtk );
-            return 1;
+            goto failed;
         }
+        sn_profile_phase(monitor,"cleanup");
         if ( fVerbose )
             Abc_Print( 1, "Inserted cell-mapped logic: gates = %u.\n",
                 (unsigned)sn_design_get_module(p->pDesign, Top)->type_objects[SN_GATE].size );
@@ -3545,14 +3751,17 @@ static int Sn_CommandPut( Abc_Frame_t * pAbc, int argc, char ** argv )
     }
     else if ( Gia_ManHasMapping(pGia) )
     {
+        pKind = "lut";
+        sn_profile_phase(monitor,"network");
         Mini_Lut_t * pLut = (Mini_Lut_t *)Abc_FrameGiaOutputMiniLut( pAbc );
         sn_lut_stats_t Stats;
         if ( pLut == NULL )
         {
             Abc_Print( -1, "Cannot extract the mapped MiniLUT network.\n" );
-            return 1;
+            goto failed;
         }
         Stats = sn_lut_analyze( pLut, &p->Boundary );
+        sn_profile_phase(monitor,"construct");
         Top = sn_design_add_lut_module( p->pDesign, p->BlastModule, pLut, &p->Boundary, "__sn_lut_mapped" );
         Mini_LutStop( pLut );
         if ( fVerbose )
@@ -3561,22 +3770,35 @@ static int Sn_CommandPut( Abc_Frame_t * pAbc, int argc, char ** argv )
     }
     else
     {
+        pKind = "aig";
+        sn_profile_phase(monitor,"network");
         Mini_Aig_t * pAig = (Mini_Aig_t *)Abc_FrameGiaOutputMiniAig( pAbc );
         assert( pAig != NULL );
+        sn_profile_phase(monitor,"construct");
         Top = sn_design_add_aig_module( p->pDesign, p->BlastModule, pAig, &p->Boundary, "__sn_aig_inserted" );
         if ( fVerbose )
             Abc_Print( 1, "Inserted unmapped logic: ANDs = %d.\n", Mini_AigAndNum(pAig) );
         Mini_AigStop( pAig );
     }
+    sn_profile_phase(monitor,"install");
+    if ( monitor )
+        fprintf(monitor->out,"%s@put profile kind=%s inputs=%zu outputs=%zu gates=%zu\n",
+                sn_profile_prefix(monitor),pKind,p->Boundary.cis.size,p->Boundary.cos.size,
+                sn_design_get_module(p->pDesign,Top)->type_objects[SN_GATE].size);
     Sn_ManReplaceBlastedModule( p, Top );
     Sn_ManAdvanceRevision( p );
     assert( sn_design_is_topo(p->pDesign) );
+    sn_profile_finish(monitor,true);
     return 0;
+failed:
+    sn_profile_finish(monitor,false);
+    return 1;
 
 usage:
     Abc_Print( -2, "usage: @put [-nvh]\n" );
     Abc_Print( -2, "\t         inserts the current &-space GIA into the SN design after @blast\n" );
-    Abc_Print( -2, "\t-v      : print reconstruction statistics\n" );
+    Abc_Print( -2, "\t-v      : print reconstruction statistics and phase times\n" );
+    Abc_Print( -2, "\t          set snprofile for compact SN phase and progress records\n" );
     Abc_Print( -2, "\t-n      : select the checked mapped main network instead of the &-space GIA\n" );
     Abc_Print( -2, "\t-h      : print the command usage\n" );
     return 1;
@@ -4099,6 +4321,7 @@ static int Sn_CommandPs( Abc_Frame_t * pAbc, int argc, char ** argv )
     size_t nObjects = 0;
     size_t i;
     int c, fDistrib = 0, fVerbose = 0, fArea = 0, fMem, fLut, fGate;
+    int compact = Sn_CompactProfile(pAbc);
     char UsedMemory[32], AllocatedMemory[32];
     Extra_UtilGetoptReset();
     while ( (c = Extra_UtilGetopt(argc, argv, "Madvh")) != EOF )
@@ -4147,7 +4370,12 @@ static int Sn_CommandPs( Abc_Frame_t * pAbc, int argc, char ** argv )
     fGate = Sn_DesignHasType( p->pDesign, SN_GATE );
     Sn_FormatMemory( Mem.total.used_bytes, UsedMemory, sizeof(UsedMemory) );
     Sn_FormatMemory( Mem.total.allocated_bytes, AllocatedMemory, sizeof(AllocatedMemory) );
-    fprintf( pAbc->Out, "SN design: top = %s  modules = %zu  objects = %zu  memory = %s/%s "
+    if ( compact )
+        fprintf(pAbc->Out,"[snprofile] @ps definitions=%zu objects=%zu used_bytes=%llu allocated_bytes=%llu\n",
+                p->pDesign->modules.size,nObjects,(unsigned long long)Mem.total.used_bytes,
+                (unsigned long long)Mem.total.allocated_bytes);
+    else
+        fprintf( pAbc->Out, "SN design: top = %s  modules = %zu  objects = %zu  memory = %s/%s "
                         "(used/allocated)\n",
              sn_name_get(&p->pDesign->names, pReport->name), p->pDesign->modules.size, nObjects,
              UsedMemory, AllocatedMemory );
@@ -4159,26 +4387,29 @@ static int Sn_CommandPs( Abc_Frame_t * pAbc, int argc, char ** argv )
         if ( pLibrary->compiled )
             fprintf( pAbc->Out, "Library compilation: %u cells unsupported for blasting.\n", pLibrary->unsupported_count );
     }
-    if ( pModuleName )
-        Sn_ModulePrintStats( pAbc->Out, pReport, fMem, fLut, fGate );
-    else
+    if ( !compact )
     {
-        fprintf( pAbc->Out, "Modules:\n" );
-        for ( i = 0; i < p->pDesign->modules.size; i++ )
-            Sn_ModulePrintStats( pAbc->Out, sn_design_get_module_const(p->pDesign, (sn_module_id_t)i),
-                                 fMem, fLut, fGate );
+        if ( pModuleName )
+            Sn_ModulePrintStats( pAbc->Out, pReport, fMem, fLut, fGate );
+        else
+        {
+            fprintf( pAbc->Out, "Modules:\n" );
+            for ( i = 0; i < p->pDesign->modules.size; i++ )
+                Sn_ModulePrintStats( pAbc->Out, sn_design_get_module_const(p->pDesign, (sn_module_id_t)i),
+                                     fMem, fLut, fGate );
+        }
     }
-    if ( fVerbose )
+    if ( fVerbose && !compact )
     {
         fprintf( pAbc->Out, "Hierarchy:\n" );
         sn_design_print_hierarchy( pAbc->Out, p->pDesign, Report );
     }
     if ( fDistrib )
     {
-        Sn_DesignPrintBlackboxes( pAbc->Out, p->pDesign, Report );
+        if ( !compact ) Sn_DesignPrintBlackboxes( pAbc->Out, p->pDesign, Report );
         Sn_DesignPrintDistrib( pAbc->Out, p->pDesign, Report );
     }
-    if ( fArea && !Sn_DesignPrintCellArea(pAbc->Out, p->pDesign, Report) )
+    if ( fArea && !Sn_DesignPrintCellArea(pAbc->Out, p->pDesign, Report, compact) )
         return 1;
     return 0;
 
@@ -4189,6 +4420,7 @@ usage:
     Abc_Print( -2, "\t-d      : print object-type and width distribution for the elaborated hierarchy\n" );
     Abc_Print( -2, "\t-a      : print physical cell counts, histogram and Liberty area (no SCL required)\n" );
     Abc_Print( -2, "\t-v      : print the hierarchy rooted at the selected module\n" );
+    Abc_Print( -2, "\t          set snprofile omits named listings and cell histograms\n" );
     Abc_Print( -2, "\t-h      : print the command usage\n" );
     return 1;
 }

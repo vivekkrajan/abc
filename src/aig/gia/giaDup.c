@@ -842,6 +842,9 @@ Gia_Man_t * Gia_ManDupWithAttributes( Gia_Man_t * p )
         pNew->vNamesIn = Vec_PtrDupStr( p->vNamesIn );
     if ( p->vNamesOut )
         pNew->vNamesOut = Vec_PtrDupStr( p->vNamesOut );        
+    // copy the packed Verilog ports of read_verilog2 if present
+    if ( p->vVlgPorts )
+        pNew->vVlgPorts = Vec_StrDup( p->vVlgPorts );
     return pNew;
 }
 Gia_Man_t * Gia_ManDupRemovePis( Gia_Man_t * p, int nRemPis )
