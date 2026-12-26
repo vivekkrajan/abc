@@ -2509,6 +2509,62 @@ struct ModuleImporter
                root == &symbol && start == offset;
     }
 
+    // Recognizes a right-hand side in which every read of the symbol is a same-width constant slice used lane by
+    // lane (through ?:, ~ and bitwise operators) with one common nonzero shift. Bit i of the driven range then
+    // depends only on bit i - shift of the same range, so the dependencies are acyclic at the bit level. Any other
+    // use of the symbol makes the dependencies unknown or cyclic.
+    bool lane_shifted_reads(const Expression& expr, const ValueSymbol& symbol, uint32_t driven_offset,
+                            uint32_t width, bool& found, int64_t& shift)
+    {
+        auto reads_symbol = [&](const Expression& e) {
+            bool read = false;
+            e.visitSymbolReferences([&](const Expression&, const Symbol& ref) {
+                if (&ref == &symbol)
+                    read = true;
+            });
+            return read;
+        };
+        if (!reads_symbol(expr))
+            return true;
+        if (const auto* conversion = expr.as_if<ConversionExpression>())
+            return conversion->operand().type->getBitWidth() == conversion->type->getBitWidth() &&
+                   lane_shifted_reads(conversion->operand(), symbol, driven_offset, width, found, shift);
+        if (const auto* conditional = expr.as_if<ConditionalExpression>())
+        {
+            for (const auto& condition : conditional->conditions)
+                if (reads_symbol(*condition.expr))
+                    return false;
+            return lane_shifted_reads(conditional->left(), symbol, driven_offset, width, found, shift) &&
+                   lane_shifted_reads(conditional->right(), symbol, driven_offset, width, found, shift);
+        }
+        if (const auto* unary = expr.as_if<UnaryExpression>())
+            return unary->op == UnaryOperator::BitwiseNot &&
+                   lane_shifted_reads(unary->operand(), symbol, driven_offset, width, found, shift);
+        if (const auto* binary = expr.as_if<BinaryExpression>())
+        {
+            if (binary->op != BinaryOperator::BinaryAnd && binary->op != BinaryOperator::BinaryOr &&
+                binary->op != BinaryOperator::BinaryXor && binary->op != BinaryOperator::BinaryXnor)
+                return false;
+            return lane_shifted_reads(binary->left(), symbol, driven_offset, width, found, shift) &&
+                   lane_shifted_reads(binary->right(), symbol, driven_offset, width, found, shift);
+        }
+        const auto* range = expr.as_if<RangeSelectExpression>();
+        if (!range || range->getSelectionKind() != RangeSelectionKind::Simple)
+            return false;
+        std::string error;
+        auto source = analyze_lvalue(*range, error);
+        const ValueSymbol* root = nullptr;
+        uint32_t start = 0;
+        if (!source || source->width != width || !static_lvalue_span(*source, root, start) || root != &symbol)
+            return false;
+        int64_t this_shift = int64_t(start) - int64_t(driven_offset);
+        if (!this_shift || (found && this_shift != shift))
+            return false;
+        found = true;
+        shift = this_shift;
+        return true;
+    }
+
     bool lower_structured_range(const ValueSymbol& symbol, uint32_t offset, uint32_t bits)
     {
         auto drivers = structured_drivers.find(&symbol);
@@ -2530,10 +2586,14 @@ struct ModuleImporter
                 if (lowering_structured.contains(assignment) && driver_offset != offset &&
                     bits == lvalue->width && shifted_slice_driver(*assignment, symbol, offset, bits))
                     continue;
-                if (approximate && lowering_structured.contains(assignment))
+                bool lane_shifted = false;
+                int64_t lane_shift = 0;
+                if (approximate && lowering_structured.contains(assignment) && bits == lvalue->width &&
+                    lane_shifted_reads(assignment->right(), symbol, driver_offset, lvalue->width, lane_shifted,
+                                       lane_shift) && lane_shifted)
                 {
-                    // -x approximation: bits the in-flight assignment drives are read through a temporary
-                    // LOOP that is closed with the final word, even when the bits read and driven are disjoint.
+                    // -x approximation: the in-flight assignment reads its own bits lane by lane with a common
+                    // shift (acyclic per bit); read them through a temporary LOOP closed with the final word.
                     if (!continuous_loops.contains(&symbol))
                     {
                         uint32_t symbol_bits = width(symbol.getType());
