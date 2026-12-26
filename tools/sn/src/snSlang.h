@@ -94,6 +94,8 @@ typedef struct sn_slang_options_t
     const char* const* library_units;
     // Opt in to legacy source and opaque-pad approximations. Off for verification.
     bool legacy;
+    // Supply two-state arithmetic models only for missing DW definitions.
+    bool dw_models;
 } sn_slang_options_t;
 
 // Parse, elaborate, and import SystemVerilog source files into a new SN design.

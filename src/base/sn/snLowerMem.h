@@ -20,6 +20,8 @@
 #ifndef ABC__base__sn__snLowerMem_h
 #define ABC__base__sn__snLowerMem_h
 #include "sn.h"
+#include "snProfile.h"
+
 ABC_NAMESPACE_HEADER_START
 
 // Selection paths are relative to the chosen root (or prefixed by its module
@@ -36,6 +38,8 @@ typedef struct sn_lower_mem_t
     bool all, preview, valid, multi_writers;
     FILE* out;
     sn_module_id_t* cache;
+    sn_profile_t* profile;
+    uint64_t visits, rebuilt, expanded, skipped, multi;
 } sn_lower_mem_t;
 
 static inline char* sn_lower_mem_path(const char* prefix, const sn_module_t* module, sn_obj_id_t obj)
@@ -68,7 +72,7 @@ static inline bool sn_lower_mem_selected(sn_lower_mem_t* ctx, const char* path, 
     }
     if (select && ctx->max_bits && bits > ctx->max_bits)
     {
-        if (ctx->preview && ++ctx->excluded <= 10)
+        if (ctx->preview && ++ctx->excluded <= 10 && !(ctx->profile && ctx->profile->compact))
             fprintf(ctx->out, "  %s: excluded by -S (%llu bits > %llu).\n", path,
                     (unsigned long long)bits, (unsigned long long)ctx->max_bits);
         return false;
@@ -451,6 +455,8 @@ static inline bool sn_lower_mem_expand(sn_module_t* m, sn_obj_id_t mem, const ch
 // each rewritten definition. Preview still counts all physical occurrences.
 static inline sn_module_id_t sn_lower_mem_visit(sn_lower_mem_t* ctx, sn_module_id_t id, const char* path)
 {
+    if (ctx->profile)
+        sn_profile_progress(ctx->profile, ctx->preview ? "preview" : "lower", "visits", ctx->visits++, 0);
     bool memoize = ctx->all || !ctx->path_count;
     if (!ctx->preview && memoize && ctx->cache[id] != SN_INVALID_ID) return ctx->cache[id];
     sn_module_t* m = sn_design_get_module(ctx->design, id);
@@ -483,7 +489,10 @@ static inline sn_module_id_t sn_lower_mem_visit(sn_lower_mem_t* ctx, sn_module_i
             {
                 bool skip = ctx->all && ctx->multi_writers;
                 if (ctx->preview)
+                {
+                    if (skip) ++ctx->skipped;
                     fprintf(ctx->out, "%s %s: %s.\n", skip ? "Skipping" : "Cannot lower", full, error);
+                }
                 if (!skip) ctx->valid = false;
                 free(full);
                 continue;
@@ -493,8 +502,9 @@ static inline sn_module_id_t sn_lower_mem_visit(sn_lower_mem_t* ctx, sn_module_i
             if (ctx->preview)
             {
                 ctx->memories++;
+                if (multi) ++ctx->multi;
                 if (!sn_lower_mem_constant_rom(m, mem)) ctx->storage_bits += bits;
-                if (ctx->memories <= 32) fprintf(ctx->out, "  %s: %u x %u = %llu storage bits%s\n",
+                if (ctx->memories <= 32 && !(ctx->profile && ctx->profile->compact)) fprintf(ctx->out, "  %s: %u x %u = %llu storage bits%s\n",
                     full, depth, width, (unsigned long long)bits, multi ? " (highest enabled port wins on collision)" : "");
                 for (size_t r = 0; r < m->type_objects[SN_MEM_READ].size; r++)
                 {
@@ -521,6 +531,7 @@ static inline sn_module_id_t sn_lower_mem_visit(sn_lower_mem_t* ctx, sn_module_i
     sn_module_id_t result = id;
     if (!ctx->preview && changed && ctx->valid)
     {
+        sn_profile_phase(ctx->profile, "rebuild");
         const char* source_name = sn_name_get(&ctx->design->names, m->name);
         size_t name_size = strlen(source_name) + 48;
         char* name = (char*)malloc(name_size);
@@ -537,6 +548,7 @@ static inline sn_module_id_t sn_lower_mem_visit(sn_lower_mem_t* ctx, sn_module_i
             sn_obj_id_t old = sn_vec_at(sn_obj_id_t, &m->type_objects[SN_INST], i);
             sn_obj_set_data(target, sn_vec_at(sn_obj_id_t, &m->copy_ids, old), children[i]);
         }
+        sn_profile_phase(ctx->profile, "expand");
         for (size_t i = 0; i < nmem; i++)
             if (chosen[i])
             {
@@ -548,8 +560,12 @@ static inline sn_module_id_t sn_lower_mem_visit(sn_lower_mem_t* ctx, sn_module_i
                     ctx->valid = false;
                     break;
                 }
+                if (ctx->profile) ++ctx->expanded;
             }
+        sn_profile_phase(ctx->profile, "reorder");
         if (ctx->valid) sn_design_reorder_module_topo(ctx->design, result);
+        if (ctx->profile) ++ctx->rebuilt;
+        sn_profile_phase(ctx->profile, "traversal");
     }
     if (!ctx->preview && memoize) ctx->cache[id] = result;
     free(chosen);

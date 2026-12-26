@@ -40,7 +40,7 @@ static void sn_slang_usage(const char* program)
     std::fprintf(stderr,
                  "\nusage: %s [-M module] [-D name[=value]]... [-B module]... [-L library]...\n"
                  "       [-I directory]... [-F file]... [-m libmap]... [-l lib=file.f]... [-C directory] [-P file.json]\n"
-                 "       [-e] [-a] [-g] [-i|-r] [-s|-u] [-p] [-t] [-V] [-c] [-h] -o file.sn file.sv ...\n"
+                 "       [-e] [-a] [-g] [-i|-r] [-s|-u] [-p] [-t] [-V] [-W] [-c] [-h] -o file.sn file.sv ...\n"
                  "    -M module\t\tselect the top module [default = unique top]\n"
                  "    -D name[=value]\tspecify a preprocessor definition; may be repeated\n"
                  "    -B module\t\timport a declared module as a black box; may be repeated\n"
@@ -52,6 +52,8 @@ static void sn_slang_usage(const char* program)
                  "\t\t\tits own +define+/+incdir+); may be repeated; a config top applies its liblist\n"
                  "    -C directory\tuse this Liberty cache directory\n"
                  "    -P file.json\twrite the top-level port layout as JSON\n"
+                 "    -W\t\t\tprovide missing DW01_add, DW02_mult and DW02_sum arithmetic models [default = no]\n"
+                 "      \t\t\tspecify all width and input-count parameters explicitly as positive integers\n"
                  "    -V\t\t\tparse all sources (including *.v and *.v.gz) as SystemVerilog\n"
                  "    -c\t\t\tlegacy synthesis only: tolerate missing sources in lists and relax diagnostics;\n"
                  "      \t\t\tmay approximate shared or internal pad nets; accepts reset followed by set\n"
@@ -83,6 +85,7 @@ int main(int argc, char** argv)
     std::vector<const char*> files;
     std::vector<std::string> define_storage;
     std::vector<const char*> blackboxes;
+    bool dw_models = false;
     bool blackbox_empty_modules = false;
     bool memories_from_attributes_only = false;
     bool preserve_metadata = false;
@@ -118,6 +121,11 @@ int main(int argc, char** argv)
         else if (std::strcmp(option, "-c") == 0)
         {
             legacy = true;
+            arg++;
+        }
+        else if (std::strcmp(option, "-W") == 0)
+        {
+            dw_models = true;
             arg++;
         }
         else if (std::strcmp(option, "-V") == 0)
@@ -260,6 +268,7 @@ int main(int argc, char** argv)
         options.library_maps = library_maps.data();
         options.systemverilog_all = systemverilog_all;
         options.legacy = legacy;
+        options.dw_models = dw_models;
         options.library_unit_count = int(library_units.size());
         options.library_units = library_units.data();
         options.port_layout_file = port_layout;

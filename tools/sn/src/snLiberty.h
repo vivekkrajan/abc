@@ -28,7 +28,9 @@
 #include <memory>
 #include <map>
 #include <set>
+#include <string_view>
 #include <unordered_set>
+#include <vector>
 
 // Deliberately interface-only: no Liberty expressions are lowered here.
 namespace sn_slang_liberty
@@ -103,6 +105,25 @@ inline sn_lib_t* load_library(const char* path, const char* cache_dir)
     if (sn_lib_ok(model) && !cached.empty() && !sn_lib_write_binary_file(model, cached.c_str(), nullptr))
         std::fprintf(stderr, "sn-slang: Liberty: cannot write cache %s\n", cached.c_str());
     return model;
+}
+
+// Configurations can exclude work. Make generated declarations visible in
+// each library loaded from a map or named compilation unit, as well as work.
+inline void add_library_source(driver::Driver& driver, std::string_view source, std::string_view label)
+{
+    if (source.empty())
+        return;
+    std::vector<const SourceLibrary*> libraries{nullptr};
+    for (const auto& tree : driver.syntaxTrees)
+        if (auto* lib = tree->getSourceLibrary(); lib && !lib->isDefault &&
+            std::find(libraries.begin(), libraries.end(), lib) == libraries.end())
+            libraries.push_back(lib);
+    for (auto* lib : libraries)
+    {
+        auto tree = syntax::SyntaxTree::fromText(source, driver.sourceManager, label, "", {}, lib);
+        tree->isLibraryUnit = true;
+        driver.syntaxTrees.push_back(std::move(tree));
+    }
 }
 
 inline bool add_interfaces(driver::Driver& driver, const std::vector<const char*>& paths, const char* top,
@@ -246,22 +267,7 @@ inline bool add_interfaces(driver::Driver& driver, const std::vector<const char*
                          "sn-slang: Liberty: retaining non-scalar cell '%s' as an opaque macro module\n",
                          name.c_str());
     }
-    if (!source.empty())
-    {
-        // A config liblist can exclude work. Install the interfaces in
-        // every library Slang actually loaded, from either a map or a unit.
-        std::vector<const SourceLibrary*> libraries{nullptr};
-        for (const auto& tree : driver.syntaxTrees)
-            if (auto* lib = tree->getSourceLibrary(); lib && !lib->isDefault &&
-                std::find(libraries.begin(), libraries.end(), lib) == libraries.end())
-                libraries.push_back(lib);
-        for (auto* lib : libraries)
-        {
-            auto tree = syntax::SyntaxTree::fromText(source, driver.sourceManager, "<Liberty interfaces>", "", {}, lib);
-            tree->isLibraryUnit = true;
-            driver.syntaxTrees.push_back(std::move(tree));
-        }
-    }
+    add_library_source(driver, source, "<Liberty interfaces>");
     library = owner.release();
     return true;
 }

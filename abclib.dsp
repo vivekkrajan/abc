@@ -1386,6 +1386,10 @@ SOURCE=.\src\base\sn\snOptArith.h
 # End Source File
 # Begin Source File
 
+SOURCE=.\src\base\sn\snProfile.h
+# End Source File
+# Begin Source File
+
 SOURCE=.\src\base\sn\snPth.h
 # End Source File
 # Begin Source File

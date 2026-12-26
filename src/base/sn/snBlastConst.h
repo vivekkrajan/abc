@@ -49,6 +49,155 @@ static inline uint32_t sn_blast_shift_distance(const int* a, uint32_t n, uint32_
     return distance;
 }
 
+// Return the slot of either phase, or the first free slot.
+static inline unsigned sn_blast_cut_find(const int* lits, unsigned count, int lit)
+{
+    unsigned i = 0;
+    while (i < count && lits[i] != (lit & ~1)) ++i;
+    return i;
+}
+
+static inline unsigned sn_blast_cut_truth(const int* lits, const unsigned* values, unsigned count, int lit)
+{
+    if (lit < 2) return lit ? 255 : 0;
+    unsigned i = sn_blast_cut_find(lits, count, lit);
+    assert(i < count);
+    return values[i] ^ ((lit & 1) ? 255 : 0);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Finds a small cut shared by all bits of a shift amount.]
+
+  Description [Expand the newest AND first, so no expanded node can
+               reappear on the frontier. Simulate the resulting cut in
+               reverse expansion order. Using the actual literals covers
+               truncation, sign extension and overflow in index arithmetic.
+               A failed or too large search creates no nodes.]
+
+***********************************************************************/
+static inline unsigned sn_blast_shift_cut(sn_blast_ctx_t* ctx, const int* amount, uint32_t n,
+                                          uint32_t work, int* inputs, uint32_t* distances, uint8_t* result_code)
+{
+    enum { limit = 64 };
+    int lits[limit + 3], steps[limit][3];
+    unsigned values[limit + 3], size = 0, dynamic = 0, vars = 0, used = 0;
+    const sn_blast_target_t* target = ctx->hash ? ctx->hash->target : NULL;
+    assert(n <= limit);
+    for (uint32_t i = 0; i < n; ++i)
+        if (amount[i] > 1)
+        {
+            ++dynamic;
+            if (sn_blast_cut_find(lits, size, amount[i]) == size)
+                lits[size++] = amount[i] & ~1;
+        }
+    if (dynamic < 4)
+    {
+        if (result_code) *result_code = SN_SHIFT_FEW;
+        return 0;
+    }
+    unsigned step;
+    for (step = 0; size && size <= limit; ++step)
+    {
+        if (size <= 3)
+        {
+            vars = size;
+            used = step;
+            for (unsigned i = 0; i < vars; ++i) inputs[i] = lits[i];
+            if (vars <= 2) break;
+        }
+        if (step == limit) break;
+        unsigned last = 0;
+        for (unsigned i = 1; i < size; ++i)
+            if (lits[i] > lits[last]) last = i;
+        int id = lits[last] >> 1;
+        int* pair = steps[step];
+        if (target)
+        {
+            if (!target->and_inputs || !target->and_inputs(target->data, id, pair)) break;
+        }
+        else
+        {
+            if (!ctx->aig || !Mini_AigNodeIsAnd(ctx->aig, id)) break;
+            pair[0] = Mini_AigNodeFanin0(ctx->aig, id);
+            pair[1] = Mini_AigNodeFanin1(ctx->aig, id);
+        }
+        pair[2] = lits[last];
+        lits[last] = lits[--size];
+        for (unsigned i = 0; i < 2; ++i)
+            if (pair[i] > 1 && sn_blast_cut_find(lits, size, pair[i]) == size)
+                lits[size++] = pair[i] & ~1;
+    }
+    if (result_code)
+        *result_code = vars ? (uint8_t)vars : (step == limit || size > limit) ? SN_SHIFT_LIMIT : SN_SHIFT_NO_CUT;
+    if (!vars) return 0;
+    size = vars;
+    for (unsigned i = 0; i < vars; ++i)
+    {
+        lits[i] = inputs[i];
+        values[i] = i == 0 ? 0xaa : i == 1 ? 0xcc : 0xf0;
+    }
+    while (used)
+    {
+        const int* pair = steps[--used];
+        values[size] = sn_blast_cut_truth(lits, values, size, pair[0]) &
+                       sn_blast_cut_truth(lits, values, size, pair[1]);
+        lits[size++] = pair[2];
+    }
+    // Saturate only the final unsigned shift distance. Every high bit counts.
+    for (unsigned k = 0; k < (1u << vars); ++k) distances[k] = 0;
+    while (n)
+    {
+        unsigned bits = sn_blast_cut_truth(lits, values, size, amount[--n]);
+        for (unsigned k = 0; k < (1u << vars); ++k)
+            if (distances[k] < work)
+            {
+                uint32_t d = 2 * distances[k] + ((bits >> k) & 1);
+                distances[k] = d < work ? d : work;
+            }
+    }
+    return vars;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Shares equal and complementary truth tables of a constant shift.]
+
+  Description [Index functions of up to three variables by their truth
+               tables normalized to zero at the all-zero assignment. No
+               assumption about alignment or the observed slice is needed.]
+
+***********************************************************************/
+static inline int* sn_blast_shift_table(sn_blast_ctx_t* ctx, const int* data, uint32_t work,
+                                        const int* amount, uint32_t n, uint32_t width,
+                                        const sn_shift_use_t* use, bool left, int fill, uint8_t* result_code)
+{
+    int inputs[3], cache[128];
+    uint32_t distances[8];
+    unsigned vars = sn_blast_shift_cut(ctx, amount, n, work, inputs, distances, result_code);
+    if (!vars) return NULL;
+    unsigned count = 1u << vars, mask = (1u << count) - 1;
+    cache[0] = 0;
+    for (unsigned i = 1; i <= (mask >> 1); ++i) cache[i] = -1;
+    int* result = sn_blast_alloc_bits(width);
+    for (uint32_t i = 0; i < width; ++i)
+    {
+        unsigned truth = 0;
+        if (!use || sn_shift_bit_used(use, width, i))
+            for (unsigned k = 0; k < count; ++k)
+            {
+                uint32_t src = left ? i - distances[k] : i + distances[k];
+                truth |= (unsigned)(src < work ? data[src] : fill) << k;
+            }
+        int phase = truth & 1;
+        if (phase) truth ^= mask;
+        int* lit = &cache[truth >> 1];
+        if (*lit < 0) *lit = sn_blast_lut_rec(ctx, inputs, vars, truth);
+        result[i] = *lit ^ phase;
+    }
+    return result;
+}
+
 /**Function*************************************************************
 
   Synopsis    [Decodes the first count shift amounts using shared half decoders.]

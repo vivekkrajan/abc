@@ -55,6 +55,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -13520,6 +13521,60 @@ static constexpr Flags sn_unused_code_flag()
         return Flags::IgnoreUninstantiatedModules;
 }
 
+/**Function*************************************************************
+
+  Synopsis    [Supplies optional two-state arithmetic models for missing modules.]
+
+  Description [Use ordinary RTL elaboration for port binding, parameter
+               specialization and width checks. Explicit source and library
+               definitions take precedence. Require explicit dimensions.]
+
+***********************************************************************/
+static void add_dw_models(driver::Driver& driver, std::set<std::string_view>& models)
+{
+    sn_slang_liberty::Scan scan;
+    for (const auto& tree : driver.syntaxTrees)
+        tree->root().visit(scan);
+    std::string source;
+    auto supply = [&](const char* name, const char* rtl) {
+        if (scan.definitions.contains(name) ||
+            std::none_of(scan.instances.begin(), scan.instances.end(),
+                         [name](auto* inst) { return inst->type.valueText() == name; }))
+            return;
+        source += rtl;
+        models.emplace(name);
+    };
+    supply("DW01_add", R"(
+module DW01_add #(parameter integer width) (
+    input wire [width-1:0] A, B, input wire CI, output wire [width-1:0] SUM, output wire CO);
+    if (width <= 0) $error("DW01_add requires positive width");
+    assign {CO, SUM} = {1'b0, A} + {1'b0, B} + CI;
+endmodule
+)");
+    supply("DW02_mult", R"(
+module DW02_mult #(parameter integer A_width, B_width) (
+    input wire [A_width-1:0] A, input wire [B_width-1:0] B, input wire TC,
+    output wire [A_width+B_width-1:0] PRODUCT);
+    if (A_width <= 0 || B_width <= 0) $error("DW02_mult requires positive widths");
+    wire signed [A_width:0] x = {TC & A[A_width-1], A};
+    wire signed [B_width:0] y = {TC & B[B_width-1], B};
+    assign PRODUCT = x * y;
+endmodule
+)");
+    supply("DW02_sum", R"(
+module DW02_sum #(parameter integer num_inputs, input_width) (
+    input wire [num_inputs*input_width-1:0] INPUT, output reg [input_width-1:0] SUM);
+    if (num_inputs <= 0 || input_width <= 0) $error("DW02_sum requires positive dimensions");
+    always @* begin
+        SUM = 0;
+        for (integer i = 0; i < num_inputs; i = i + 1)
+            SUM = SUM + INPUT[i*input_width +: input_width];
+    end
+endmodule
+)");
+    sn_slang_liberty::add_library_source(driver, source, "<SN arithmetic models>");
+}
+
 static sn_design_t* read_files_top(int file_count, const char* const* file_paths, const char* top_module,
                                    int define_count, const char* const* defines, int blackbox_count,
                                    const char* const* blackboxes, bool blackbox_empty_modules,
@@ -13535,7 +13590,7 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
                                    int library_map_count = 0, const char* const* library_maps = nullptr,
                                    bool systemverilog_all = false,
                                    int library_unit_count = 0, const char* const* library_units = nullptr,
-                                   bool legacy = false)
+                                   bool legacy = false, bool dw_models = false)
 {
     using clock = std::chrono::steady_clock;
     if (timing)
@@ -13705,6 +13760,9 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
         return nullptr;
     std::unique_ptr<sn_library_t, decltype(&sn_library_release)> library(parsed_library, sn_library_release);
 
+    std::set<std::string_view> supplied_models;
+    if (dw_models)
+        add_dw_models(driver, supplied_models);
     auto parse_end = clock::now();
 
     if (legacy)
@@ -13748,6 +13806,10 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
     for (const InstanceBodySymbol* body : bodies)
     {
         std::string_view name = body->getDefinition().name;
+        // Report once per reachable model, even with multiple specializations.
+        if (!supplied_models.empty() && supplied_models.erase(name) && !named_blackboxes.contains(std::string(name)))
+            std::fprintf(stderr, "sn-slang: -W provides a two-state arithmetic model for %.*s\n",
+                         int(name.size()), name.data());
         if (name.size() >= 5 && name.compare(0, 5, "__sn_") == 0)
         {
             std::fprintf(stderr,
@@ -14048,7 +14110,7 @@ extern "C" sn_design_t* sn_slang_read_files_top_options_timed(int file_count, co
                           options->library_source_count, options->library_sources, options->port_layout_file,
                           options->preserve_state, options->library_map_count, options->library_maps,
                           options->systemverilog_all, options->library_unit_count,
-                          options->library_units, options->legacy);
+                          options->library_units, options->legacy, options->dw_models);
 }
 
 extern "C" bool sn_slang_write_binary_files_top_options_timed(int file_count, const char* const* file_paths,

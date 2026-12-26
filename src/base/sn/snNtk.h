@@ -101,25 +101,62 @@ static inline sn_obj_id_t sn_ntk_construct(void* context, sn_module_t* module, u
     return sn_owner_output(module, owner->object, binding->output);
 }
 
+// A hierarchy pass uses one library pair. Checked entries are in library
+// traversal order. Gate pointers remain stable when a mapper renumbers cells.
+// Standalone reconstruction owns its bindings and checks only gates it uses.
+typedef struct sn_ntk_gates_t
+{
+    st__table* index;
+    sn_mio_binding_t* owned;
+    int count;
+} sn_ntk_gates_t;
+
+static inline bool sn_ntk_gates_init(sn_ntk_gates_t* gates, Mio_Library_t* mio, sn_mio_binding_t* checked)
+{
+    Mio_Gate_t* gate;
+    int i = 0;
+    gates->count = Mio_LibraryReadGateNum(mio);
+    gates->index = st__init_table(st__ptrcmp, st__ptrhash);
+    if (!checked)
+        gates->owned = (sn_mio_binding_t*)calloc((size_t)gates->count, sizeof(*gates->owned));
+    if (!gates->index || (!checked && !gates->owned))
+        return false;
+    Mio_LibraryForEachGate(mio, gate)
+    {
+        if (i >= gates->count || (checked && checked[i].kind == SN_MIO_UNBOUND))
+            return false;
+        sn_mio_binding_t* entry = checked ? &checked[i] : &gates->owned[i];
+        if (st__insert(gates->index, (char*)gate, (char*)entry) != 0)
+            return false;
+        ++i;
+    }
+    return true;
+}
+
+static inline void sn_ntk_gates_destroy(sn_ntk_gates_t* gates)
+{
+    if (gates->index) st__free_table(gates->index);
+    if (gates->owned)
+        for (int i = 0; i < gates->count; ++i)
+            sn_mio_binding_destroy(&gates->owned[i]);
+    free(gates->owned);
+}
+
 // All cells, pin permutations, twin connections and topology are checked before
 // adding a module. Call on a replacement design and install only after sn_check.
 // Main-network connectivity and Mio IDs are never changed by this adapter.
-static inline sn_module_id_t sn_design_add_mapped_network_impl(sn_design_t* design, sn_module_id_t source,
+static inline sn_module_id_t sn_design_add_mapped_network_indexed(sn_design_t* design, sn_module_id_t source,
     Abc_Ntk_t* network, Mio_Library_t* mio, const sn_blast_boundary_t* boundary, const char* name,
-    bool reuse_scalars, const char** reason)
+    bool reuse_scalars, const char** reason, st__table* gates, sn_profile_t* profile)
 {
     sn_module_id_t result = SN_INVALID_ID;
     sn_ntk_context_t state = {NULL, 0, design->names.names.size};
-    sn_mio_binding_t* bindings = NULL;
-    bool* checked = NULL;
     int* indices = NULL;
     Vec_Ptr_t* nodes = NULL;
     Vec_Int_t* mapping = NULL;
     Vec_Str_t* names = NULL;
-    st__table* gates = NULL;
-    Mio_Gate_t* gate;
     Abc_Obj_t *node, *fanin;
-    int i, k, gate_count = 0;
+    int i, k;
     *reason = "expected a combinational mapped network bound to the current SN/Mio library";
     if (!design->library || !network || !mio || !Abc_NtkIsLogic(network) || !Abc_NtkHasMapping(network) ||
         network->pManFunc != mio || Abc_NtkLatchNum(network) || Abc_NtkBoxNum(network) ||
@@ -133,13 +170,9 @@ static inline sn_module_id_t sn_design_add_mapped_network_impl(sn_design_t* desi
     }
     *reason = "out of memory preparing mapped-network reconstruction";
     state.count = (uint32_t)Abc_NtkObjNumMax(network);
-    gate_count = Mio_LibraryReadGateNum(mio);
     state.nodes = (sn_ntk_node_t*)calloc(state.count, sizeof(*state.nodes));
     indices = (int*)malloc((size_t)state.count * sizeof(*indices));
-    bindings = (sn_mio_binding_t*)calloc((size_t)gate_count, sizeof(*bindings));
-    checked = (bool*)calloc((size_t)gate_count, sizeof(*checked));
-    gates = st__init_table(st__ptrcmp, st__ptrhash);
-    if (!state.nodes || !indices || !bindings || !checked || !gates)
+    if (!state.nodes || !indices)
         goto cleanup;
     for (uint32_t id = 0; id < state.count; ++id)
     {
@@ -147,17 +180,12 @@ static inline sn_module_id_t sn_design_add_mapped_network_impl(sn_design_t* desi
         state.nodes[id].owner = id;
         state.nodes[id].object = SN_INVALID_ID;
     }
-    i = 0;
-    Mio_LibraryForEachGate(mio, gate)
-    {
-        if (i >= gate_count || st__insert(gates, (char*)gate, (char*)&bindings[i++]) == st__OUT_OF_MEM)
-            goto cleanup;
-    }
     nodes = Abc_NtkDfs(network, 0);
     Abc_NtkForEachCi(network, node, i)
         indices[Abc_ObjId(node)] = i;
     Vec_PtrForEachEntry(Abc_Obj_t*, nodes, node, i)
     {
+        if (profile && !(i & 4095)) sn_profile_progress(profile, "validate", "nodes", i, Vec_PtrSize(nodes));
         uint32_t id = (uint32_t)Abc_ObjId(node);
         sn_mio_binding_t* binding = NULL;
         state.nodes[id].present = true;
@@ -175,14 +203,11 @@ static inline sn_module_id_t sn_design_add_mapped_network_impl(sn_design_t* desi
         *reason = "node gate does not belong to the selected mapping library";
         if (!st__lookup(gates, (char*)node->pData, (char**)&binding))
             goto cleanup;
-        if (!checked[binding - bindings])
+        if (binding->kind == SN_MIO_UNBOUND &&
+            !sn_mio_bind_gate(design->library, (Mio_Gate_t*)node->pData, binding))
         {
-            checked[binding - bindings] = true;
-            if (!sn_mio_bind_gate(design->library, (Mio_Gate_t*)node->pData, binding))
-            {
-                *reason = binding->reason;
-                goto cleanup;
-            }
+            *reason = binding->reason;
+            goto cleanup;
         }
         *reason = "mapped node has the wrong number of physical inputs";
         if (binding->input_count != state.nodes[id].inputs)
@@ -250,23 +275,32 @@ static inline sn_module_id_t sn_design_add_mapped_network_impl(sn_design_t* desi
         memcpy(&value, Vec_StrArray(names) + i, sizeof(value));
         Vec_IntPush(mapping, value);
     }
+    sn_profile_phase(profile, "resolve");
     *reason = "checked mini-mapping reconstruction failed";
     result = sn_design_add_gate_module_impl(design, source, Vec_IntArray(mapping), (size_t)Vec_IntSize(mapping),
-        boundary, sn_ntk_resolve, &state, name, sn_ntk_validate, sn_ntk_construct, reuse_scalars);
+        boundary, sn_ntk_resolve, &state, name, sn_ntk_validate, sn_ntk_construct, reuse_scalars, profile);
     if (result != SN_INVALID_ID)
         *reason = NULL;
 cleanup:
-    if (bindings)
-        for (i = 0; i < gate_count; ++i)
-            sn_mio_binding_destroy(&bindings[i]);
-    free(bindings);
-    free(checked);
     free(state.nodes);
     free(indices);
-    if (gates) st__free_table(gates);
     if (nodes) Vec_PtrFree(nodes);
     if (mapping) Vec_IntFree(mapping);
     if (names) Vec_StrFree(names);
+    return result;
+}
+
+static inline sn_module_id_t sn_design_add_mapped_network_impl(sn_design_t* design, sn_module_id_t source,
+    Abc_Ntk_t* network, Mio_Library_t* mio, const sn_blast_boundary_t* boundary, const char* name,
+    bool reuse_scalars, const char** reason, sn_profile_t* profile)
+{
+    sn_ntk_gates_t gates = {NULL, NULL, 0};
+    sn_module_id_t result = SN_INVALID_ID;
+    *reason = "cannot index the selected mapping library";
+    if (mio && sn_ntk_gates_init(&gates, mio, NULL))
+        result = sn_design_add_mapped_network_indexed(design, source, network, mio, boundary, name,
+                                                      reuse_scalars, reason, gates.index, profile);
+    sn_ntk_gates_destroy(&gates);
     return result;
 }
 
@@ -279,7 +313,7 @@ static inline sn_module_id_t sn_design_add_mapped_network(sn_design_t* design, s
     Abc_Ntk_t* network, Mio_Library_t* mio, const sn_blast_boundary_t* boundary, const char* name,
     const char** reason)
 {
-    return sn_design_add_mapped_network_impl(design, source, network, mio, boundary, name, false, reason);
+    return sn_design_add_mapped_network_impl(design, source, network, mio, boundary, name, false, reason, NULL);
 }
 
 ABC_NAMESPACE_HEADER_END

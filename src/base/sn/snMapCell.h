@@ -44,7 +44,7 @@ typedef struct sn_map_cell_stats_t
 
 typedef struct sn_map_cell_profile_t
 {
-    abctime blast, fold, rebuild, slowest, constants, classes;
+    abctime blast, fold, rebuild, slowest, constants, classes, index, construct, replace;
     sn_module_id_t slowest_module;
 } sn_map_cell_profile_t;
 
@@ -219,12 +219,13 @@ static inline int sn_map_class_compare(const void* a, const void* b)
 
 ***********************************************************************/
 static inline bool sn_map_cell_classes(sn_design_t* d, const uint8_t* reachable, sn_port_facts_t* facts,
-    sn_map_class_t* order, sn_map_cell_stats_t* stats, const char** reason)
+    sn_map_class_t* order, sn_map_cell_stats_t* stats, const char** reason, sn_profile_t* monitor)
 {
     st__table* classes = st__init_table(Sn_AigKeyCompare,Sn_AigKeyHash);
     bool ok = classes != NULL;
     for (sn_module_id_t id = 0; ok && id < d->modules.size; ++id)
     {
+        if (monitor) sn_profile_progress(monitor, "classify", "definitions", id, d->modules.size);
         order[id].id = order[id].representative = id;
         if (!reachable[id] || sn_module_is_technology_primitive(sn_design_get_module_const(d,id))) continue;
         sn_blast_boundary_t boundary;
@@ -254,10 +255,10 @@ static inline bool sn_map_cell_classes(sn_design_t* d, const uint8_t* reachable,
 // refuse instead of silently leaving an unmapped partition. The caller must
 // supply a private design copy and install it only after this function succeeds.
 // Mapping is deliberately serial/in-process; no BLIF or worker protocol here.
-static inline bool sn_design_map_cell_hierarchy_options(sn_design_t* design, sn_module_id_t root,
+static inline bool sn_design_map_cell_hierarchy_bound(sn_design_t* design, sn_module_id_t root,
     Mio_Library_t* mio, sn_map_cell_partition_fn map, void* context,
     sn_map_cell_stats_t* stats, const char** reason, sn_map_cell_profile_t* profile,
-    bool propagate, bool reuse, FILE* progress)
+    bool propagate, bool reuse, FILE* progress, sn_mio_binding_t* checked, sn_profile_t* monitor)
 {
     size_t count = design->modules.size;
     uint8_t* reachable = (uint8_t*)calloc(count, 1);
@@ -265,6 +266,7 @@ static inline bool sn_design_map_cell_hierarchy_options(sn_design_t* design, sn_
     bool success = false;
     sn_port_facts_t facts = {NULL, NULL, 0, 0, 0};
     sn_port_facts_t* constants = propagate ? &facts : NULL;
+    sn_ntk_gates_t gates = {NULL, NULL, 0};
     sn_map_class_t* order = NULL;
     Abc_Ntk_t* network = NULL;
     abctime started = 0;
@@ -304,11 +306,20 @@ static inline bool sn_design_map_cell_hierarchy_options(sn_design_t* design, sn_
     {
         if (profile) started = Abc_ClockHr();
         order = (sn_map_class_t*)calloc(count, sizeof(*order));
-        if (!order || !sn_map_cell_classes(design,reachable,constants,order,stats,reason)) goto cleanup;
+        if (!order || !sn_map_cell_classes(design,reachable,constants,order,stats,reason,monitor)) goto cleanup;
         if (profile) profile->classes = Abc_ClockHr() - started;
     }
+    sn_design_begin_rebuild(design);
+    if (profile) started = Abc_ClockHr();
+    if (!sn_ntk_gates_init(&gates, mio, checked))
+    {
+        *reason = "cannot index the selected mapping library";
+        goto cleanup;
+    }
+    if (profile) profile->index = Abc_ClockHr() - started;
     for (sn_module_id_t index = 0; index < count; ++index)
     {
+        if (monitor) sn_profile_progress(monitor, "map", "definitions", index, count);
         sn_module_id_t id = reuse ? order[index].id : index;
 
         if (!reachable[id]) continue;
@@ -376,8 +387,10 @@ static inline bool sn_design_map_cell_hierarchy_options(sn_design_t* design, sn_
             unsigned suffix = 0;
             do { snprintf(temporary_name, sizeof(temporary_name), "__sn_cell_partition_%u_%u", id, suffix++); }
             while (sn_design_find_module(design, temporary_name) != SN_INVALID_ID);
-            replacement = sn_design_add_mapped_network_impl(design, id, network, mio, &boundary, temporary_name,
-                                                            true, reason);
+            if (profile) started = Abc_ClockHr();
+            replacement = sn_design_add_mapped_network_indexed(design, id, network, mio, &boundary,
+                                                               temporary_name, true, reason, gates.index, NULL);
+            if (profile) profile->construct += Abc_ClockHr() - started;
         }
         else *reason = "mapping failed or changed partition port correspondence";
         sn_blast_boundary_destroy(&boundary);
@@ -388,10 +401,12 @@ static inline bool sn_design_map_cell_hierarchy_options(sn_design_t* design, sn_
         }
         if (replacement == SN_INVALID_ID) goto cleanup;
         stats->output_cells += sn_design_get_module_const(design, replacement)->type_objects[SN_GATE].size;
+        if (profile) started = Abc_ClockHr();
         sn_design_replace_appended_module(design, id, original_name, replacement);
         if (profile)
         {
             abctime end = Abc_ClockHr();
+            profile->replace += end - started;
             profile->rebuild += end - mapped;
             if (!stats->mapped_modules || end - start > profile->slowest)
             {
@@ -405,12 +420,23 @@ static inline bool sn_design_map_cell_hierarchy_options(sn_design_t* design, sn_
     *reason = NULL;
     success = true;
 cleanup:
+    sn_design_end_rebuild(design);
+    sn_ntk_gates_destroy(&gates);
     if (network) Abc_NtkDelete(network);
     free(order);
     sn_port_facts_free(&facts);
     sn_vec_destroy(&pending);
     free(reachable);
     return success;
+}
+
+static inline bool sn_design_map_cell_hierarchy_options(sn_design_t* design, sn_module_id_t root,
+    Mio_Library_t* mio, sn_map_cell_partition_fn map, void* context,
+    sn_map_cell_stats_t* stats, const char** reason, sn_map_cell_profile_t* profile,
+    bool propagate, bool reuse, FILE* progress)
+{
+    return sn_design_map_cell_hierarchy_bound(design, root, mio, map, context, stats, reason, profile,
+                                               propagate, reuse, progress, NULL, NULL);
 }
 
 static inline bool sn_design_map_cell_hierarchy_profile(sn_design_t* design, sn_module_id_t root,

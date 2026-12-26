@@ -20,6 +20,7 @@
 #ifndef ABC__base__sn__snGia_h
 #define ABC__base__sn__snGia_h
 #include "snBlast.h"
+#include "snProfile.h"
 #include "aig/gia/gia.h"
 ABC_NAMESPACE_HEADER_START
 
@@ -46,6 +47,8 @@ typedef struct Sn_GiaProfile_t_
     sn_obj_type_t * pOwners;
     sn_obj_type_t Active;
     int Size, Capacity;
+    sn_profile_t * monitor;
+    uint64_t evaluations;
 } Sn_GiaProfile_t;
 void Sn_GiaProfileStart( sn_blast_options_t * pOptions, Sn_GiaProfile_t * p );
 void Sn_GiaProfileStop( sn_blast_options_t * pOptions );
