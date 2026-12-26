@@ -55,6 +55,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -11786,17 +11787,13 @@ struct ModuleImporter
         };
         std::unordered_map<const ValueSymbol*, std::vector<Port>> ports;
         std::unordered_map<sn_obj_id_t, sn_obj_id_t> inverted_clocks;
-        for (const SequentialBlock& original_sequential : sequential_blocks)
+        for (const SequentialBlock& sequential : sequential_blocks)
         {
-            // The legacy set-first mapping rewrites the controls on a copy; the memory writers still identify
-            // the process by the address of the original block.
-            SequentialBlock sequential = original_sequential;
             const Statement* normal_statement = sequential.synchronous_body;
             if (!normal_statement)
                 return false;
             std::vector<const ValueSymbol*> unreset_targets;
             std::vector<SelectedValue> unreset_selected_targets;
-            bool set_first = false;
             if (sequential.reset != SN_INVALID_ID)
             {
                 if (!sequential.asynchronous_body)
@@ -11823,19 +11820,20 @@ struct ModuleImporter
                 if (!lower_reset_branch(*sequential.asynchronous_body, reset_values))
                     return false;
                 sn_obj_id_t reset_signal = sequential.reset;
+                sn_obj_id_t set_signal = sequential.set;
                 uint32_t reset_flags = sequential.flags;
                 bool separate_set = sequential.set_body != nullptr;
+                bool set_first = false;
                 if (separate_set)
                 {
                     // Keep independent edges for reset/set and asynchronous data loads.
                     ProceduralValues set_values;
                     if (!lower_reset_branch(*sequential.set_body, set_values))
                         return false;
-                    auto const_bits = [&](const auto& values, const auto& key, bool ones) {
-                        auto it = values.find(key);
-                        if (it == values.end())
+                    auto uniform = [&](sn_obj_id_t value, bool ones) {
+                        if (value == SN_INVALID_ID)
                             return false;
-                        auto value = materialize_constant_slice(it->second);
+                        value = materialize_constant_slice(value);
                         auto type = sn_obj_type(module, value);
                         if (ones ? (type != SN_CONST1 && type != SN_CONST) : (type != SN_CONST0 && type != SN_CONST))
                             return false;
@@ -11843,6 +11841,17 @@ struct ModuleImporter
                             if (sn_const_bit(module, value, bit) != ones)
                                 return false;
                         return true;
+                    };
+                    auto const_bits = [&](const auto& values, const auto& key, bool ones) {
+                        auto it = values.find(key);
+                        if (it == values.end())
+                            return false;
+                        // The materialized constant no longer carries the original X/Z masks.
+                        auto valid = constant_valid_masks.find(it->second);
+                        auto z = constant_z_masks.find(it->second);
+                        return (valid == constant_valid_masks.end() || uniform(valid->second, true)) &&
+                               (z == constant_z_masks.end() || uniform(z->second, false)) &&
+                               uniform(it->second, ones);
                     };
                     auto reset_set = [&](const auto& key, const auto& low, const auto& high) {
                         return low.contains(key) && const_bits(high, key, true);
@@ -11855,6 +11864,11 @@ struct ModuleImporter
                         ok = ok && reset_set(target, reset_values.values, set_values.values);
                     for (const auto& target : sequential.selected_targets)
                         ok = ok && reset_set(target, reset_values.selected_values, set_values.selected_values);
+                    auto active = [&](sn_obj_id_t signal, uint32_t negedge) {
+                        return (reset_flags & negedge)
+                            ? sn_module_add_operator(module, SN_LOG_NOT, 1, false, 1, &signal, nullptr)
+                            : signal;
+                    };
                     if (!ok && legacy)
                     {
                         // Only combine two known, identical constant actions on every target.
@@ -11888,11 +11902,6 @@ struct ModuleImporter
                             ok = ok && same_constant(target, reset_values.selected_values, set_values.selected_values);
                         if (ok)
                         {
-                            auto active = [&](sn_obj_id_t signal, uint32_t negedge) {
-                                return (reset_flags & negedge)
-                                    ? sn_module_add_operator(module, SN_LOG_NOT, 1, false, 1, &signal, nullptr)
-                                    : signal;
-                            };
                             sn_obj_id_t controls[2] = {active(sequential.reset, SN_REG_RESET_NEGEDGE),
                                                        active(sequential.set, SN_REG_SET_NEGEDGE)};
                             reset_signal = sn_module_add_operator(module, SN_LOG_OR, 1, false, 2, controls, nullptr);
@@ -11915,17 +11924,11 @@ struct ModuleImporter
                             // "if (set) q <= '1; else if (rst) q <= '0;": give the set priority by resetting only
                             // while the set is inactive. A register cannot reproduce the source when the set
                             // releases while the reset stays asserted: the source holds, the register resets.
-                            auto active_high = [&](sn_obj_id_t signal, bool negedge) {
-                                return negedge ? sn_module_add_operator(module, SN_LOG_NOT, 1, false, 1, &signal, nullptr)
-                                               : signal;
-                            };
-                            sn_obj_id_t first = active_high(sequential.reset, sequential.flags & SN_REG_RESET_NEGEDGE);
-                            sn_obj_id_t second = active_high(sequential.set, sequential.flags & SN_REG_SET_NEGEDGE);
-                            sn_obj_id_t not_first = sn_module_add_operator(module, SN_LOG_NOT, 1, false, 1, &first, nullptr);
-                            sn_obj_id_t both[2] = {second, not_first};
-                            sequential.reset = sn_module_add_operator(module, SN_LOG_AND, 1, false, 2, both, nullptr);
-                            sequential.set = first;
-                            sequential.flags &= ~(SN_REG_RESET_NEGEDGE | SN_REG_SET_NEGEDGE);
+                            set_signal = active(sequential.reset, SN_REG_RESET_NEGEDGE);
+                            sn_obj_id_t inactive = sn_module_add_operator(module, SN_LOG_NOT, 1, false, 1, &set_signal, nullptr);
+                            sn_obj_id_t both[2] = {active(sequential.set, SN_REG_SET_NEGEDGE), inactive};
+                            reset_signal = sn_module_add_operator(module, SN_LOG_AND, 1, false, 2, both, nullptr);
+                            reset_flags &= ~(SN_REG_RESET_NEGEDGE | SN_REG_SET_NEGEDGE);
                             ok = true;
                             set_first = true;
                             std::fprintf(stderr,
@@ -11945,7 +11948,7 @@ struct ModuleImporter
                     if (separate_set)
                     {
                         sn_reg_set_fanin(module, pair.out, SN_REG_RESET, reset_signal);
-                        sn_reg_set_fanin(module, pair.out, SN_REG_SET, sequential.set);
+                        sn_reg_set_fanin(module, pair.out, SN_REG_SET, set_signal);
                         if (!set_first && reset_type != SN_CONST0)
                             sn_reg_set_fanin(module, pair.out, SN_REG_RESET_VALUE, reset_value);
                         sn_reg_set_flags(module, pair.out, reset_flags | SN_REG_SET_ASYNC);
@@ -12136,7 +12139,7 @@ struct ModuleImporter
                 clock = it->second;
             }
             for (const MemoryWrite& write : writes)
-                ports[write.memory].push_back({write, clock, &original_sequential});
+                ports[write.memory].push_back({write, clock, &sequential});
         }
 
         // Across processes there is no source priority. Only disjoint fields
@@ -13562,6 +13565,60 @@ static constexpr Flags sn_unused_code_flag()
         return Flags::IgnoreUninstantiatedModules;
 }
 
+/**Function*************************************************************
+
+  Synopsis    [Supplies optional two-state arithmetic models for missing modules.]
+
+  Description [Use ordinary RTL elaboration for port binding, parameter
+               specialization and width checks. Explicit source and library
+               definitions take precedence. Require explicit dimensions.]
+
+***********************************************************************/
+static void add_dw_models(driver::Driver& driver, std::set<std::string_view>& models)
+{
+    sn_slang_liberty::Scan scan;
+    for (const auto& tree : driver.syntaxTrees)
+        tree->root().visit(scan);
+    std::string source;
+    auto supply = [&](const char* name, const char* rtl) {
+        if (scan.definitions.contains(name) ||
+            std::none_of(scan.instances.begin(), scan.instances.end(),
+                         [name](auto* inst) { return inst->type.valueText() == name; }))
+            return;
+        source += rtl;
+        models.emplace(name);
+    };
+    supply("DW01_add", R"(
+module DW01_add #(parameter integer width) (
+    input wire [width-1:0] A, B, input wire CI, output wire [width-1:0] SUM, output wire CO);
+    if (width <= 0) $error("DW01_add requires positive width");
+    assign {CO, SUM} = {1'b0, A} + {1'b0, B} + CI;
+endmodule
+)");
+    supply("DW02_mult", R"(
+module DW02_mult #(parameter integer A_width, B_width) (
+    input wire [A_width-1:0] A, input wire [B_width-1:0] B, input wire TC,
+    output wire [A_width+B_width-1:0] PRODUCT);
+    if (A_width <= 0 || B_width <= 0) $error("DW02_mult requires positive widths");
+    wire signed [A_width:0] x = {TC & A[A_width-1], A};
+    wire signed [B_width:0] y = {TC & B[B_width-1], B};
+    assign PRODUCT = x * y;
+endmodule
+)");
+    supply("DW02_sum", R"(
+module DW02_sum #(parameter integer num_inputs, input_width) (
+    input wire [num_inputs*input_width-1:0] INPUT, output reg [input_width-1:0] SUM);
+    if (num_inputs <= 0 || input_width <= 0) $error("DW02_sum requires positive dimensions");
+    always @* begin
+        SUM = 0;
+        for (integer i = 0; i < num_inputs; i = i + 1)
+            SUM = SUM + INPUT[i*input_width +: input_width];
+    end
+endmodule
+)");
+    sn_slang_liberty::add_library_source(driver, source, "<SN arithmetic models>");
+}
+
 static sn_design_t* read_files_top(int file_count, const char* const* file_paths, const char* top_module,
                                    int define_count, const char* const* defines, int blackbox_count,
                                    const char* const* blackboxes, bool blackbox_empty_modules,
@@ -13577,7 +13634,7 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
                                    int library_map_count = 0, const char* const* library_maps = nullptr,
                                    bool systemverilog_all = false,
                                    int library_unit_count = 0, const char* const* library_units = nullptr,
-                                   bool legacy = false, bool approximate = false)
+                                   bool legacy = false, bool dw_models = false, bool approximate = false)
 {
     using clock = std::chrono::steady_clock;
     if (timing)
@@ -13747,6 +13804,9 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
         return nullptr;
     std::unique_ptr<sn_library_t, decltype(&sn_library_release)> library(parsed_library, sn_library_release);
 
+    std::set<std::string_view> supplied_models;
+    if (dw_models)
+        add_dw_models(driver, supplied_models);
     auto parse_end = clock::now();
 
     if (legacy)
@@ -13790,6 +13850,10 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
     for (const InstanceBodySymbol* body : bodies)
     {
         std::string_view name = body->getDefinition().name;
+        // Report once per reachable model, even with multiple specializations.
+        if (!supplied_models.empty() && supplied_models.erase(name) && !named_blackboxes.contains(std::string(name)))
+            std::fprintf(stderr, "sn-slang: -W provides a two-state arithmetic model for %.*s\n",
+                         int(name.size()), name.data());
         if (name.size() >= 5 && name.compare(0, 5, "__sn_") == 0)
         {
             std::fprintf(stderr,
@@ -14082,6 +14146,11 @@ extern "C" sn_design_t* sn_slang_read_files_top_options_timed(int file_count, co
 {
     const sn_slang_options_t empty = {};
     options = options ? options : &empty;
+    if (options->approximate && !options->legacy)
+    {
+        std::fprintf(stderr, "sn-slang: approximate import requires legacy mode\n");
+        return nullptr;
+    }
     return read_files_top(file_count, file_paths, top_module, options->define_count, options->defines,
                           options->blackbox_count, options->blackboxes, options->blackbox_empty_modules,
                           options->memories_from_attributes_only, options->preserve_metadata,
@@ -14091,7 +14160,7 @@ extern "C" sn_design_t* sn_slang_read_files_top_options_timed(int file_count, co
                           options->library_source_count, options->library_sources, options->port_layout_file,
                           options->preserve_state, options->library_map_count, options->library_maps,
                           options->systemverilog_all, options->library_unit_count,
-                          options->library_units, options->legacy, options->approximate);
+                          options->library_units, options->legacy, options->dw_models, options->approximate);
 }
 
 extern "C" bool sn_slang_write_binary_files_top_options_timed(int file_count, const char* const* file_paths,

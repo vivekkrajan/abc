@@ -59,7 +59,11 @@ static sn_obj_type_t Sn_GiaProfileEvent( sn_blast_ctx_t * pCtx, sn_obj_type_t Ne
     if ( Prev != SN_NONE )
         p->TimeNs[Prev] += Now - p->Stamp;
     if ( fEnter )
+    {
+        if ( p->monitor && !(p->evaluations++ & 4095) )
+            sn_profile_progress(p->monitor,"build","evaluations",p->evaluations-1,0);
         ++p->Calls[Next];
+    }
     p->Stamp = Now;
     p->Active = Next;
     return Prev;
@@ -360,6 +364,15 @@ static int Sn_GiaHashAnd( sn_blast_ctx_t * p, int a, int b )
     Gia_Man_t * pGia = (Gia_Man_t *)p->hash->target->data;
     return Gia_ManObjNum(pGia) < GIA_NONE ? Gia_ManHashAnd(pGia, a, b) : -1;
 }
+static bool Sn_GiaAndInputs( void * p, int Id, int * pInputs )
+{
+    Gia_Man_t * pGia = (Gia_Man_t *)p;
+    Gia_Obj_t * pObj = Gia_ManObj(pGia, Id);
+    if ( !Gia_ObjIsAndReal(pGia, pObj) ) return false;
+    pInputs[0] = Gia_ObjFaninLit0(pObj, Id);
+    pInputs[1] = Gia_ObjFaninLit1(pObj, Id);
+    return true;
+}
 static int Sn_GiaAppendCo( void * p, int Lit )
 {
     Gia_Man_t * pGia = (Gia_Man_t *)p;
@@ -373,7 +386,7 @@ static Gia_Man_t * Sn_GiaBlastDirect( const sn_design_t * pDesign, sn_module_id_
     abctime Start = Abc_Clock();
     // @blast2 uses its own reversible hash during both passes.
     sn_blast_target_t Target = { NULL, fContext ? Sn_GiaStart : Sn_GiaStartHashed, Sn_GiaAppendCi,
-        fContext ? sn_blast2_hash_and : Sn_GiaHashAnd, Sn_GiaAppendCo, pCache };
+        fContext ? sn_blast2_hash_and : Sn_GiaHashAnd, Sn_GiaAppendCo, pCache, Sn_GiaAndInputs };
     int fOk = fContext ? sn_design_blast2_hier_into(pDesign, Top, Options, &pResult->Stats, pBoundary, pReport, NULL, &Target)
                        : sn_design_blast_hier_into(pDesign, Top, Options, &pResult->Stats, pBoundary, NULL, &Target);
     Gia_Man_t * pGia = (Gia_Man_t *)Target.data, * pClean;

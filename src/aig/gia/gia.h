@@ -258,6 +258,7 @@ struct Gia_Man_t_
     Vec_Int_t *    vMFFCsLuts;        // MFFCs for each lut
     Vec_Ptr_t *    vLutsRankings;     // LUTs rankings of inputs
     double         dSavedArea;        // measured solution area at MappedDelay, or -1 if unavailable
+    Vec_Str_t *    vVlgPorts;         // packed Verilog ports saved by read_verilog2
 };
 
 

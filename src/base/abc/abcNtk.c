@@ -250,6 +250,8 @@ Abc_Ntk_t * Abc_NtkStartFrom( Abc_Ntk_t * pNtk, Abc_NtkType_t Type, Abc_NtkFunc_
     // duplicate the name and the spec
     pNtkNew->pName = Extra_UtilStrsav(pNtk->pName);
     pNtkNew->pSpec = Extra_UtilStrsav(pNtk->pSpec);
+    if ( pNtk->vVlgPorts )
+        pNtkNew->vVlgPorts = Vec_StrDup( pNtk->vVlgPorts );
     // clean the node copy fields
     Abc_NtkCleanCopy( pNtk );
     // map the constant nodes
@@ -393,6 +395,8 @@ Abc_Ntk_t * Abc_NtkStartFromNoLatches( Abc_Ntk_t * pNtk, Abc_NtkType_t Type, Abc
     // duplicate the name and the spec
     pNtkNew->pName = Extra_UtilStrsav(pNtk->pName);
     pNtkNew->pSpec = Extra_UtilStrsav(pNtk->pSpec);
+    if ( pNtk->vVlgPorts )
+        pNtkNew->vVlgPorts = Vec_StrDup( pNtk->vVlgPorts );
     // clean the node copy fields
     Abc_NtkCleanCopy( pNtk );
     // map the constant nodes
@@ -1610,6 +1614,7 @@ void Abc_NtkDelete( Abc_Ntk_t * pNtk )
     assert( pNtk->pSCLib == NULL );
     Vec_IntFreeP( &pNtk->vGates );
     Vec_PtrFree( pNtk->vAttrs );
+    Vec_StrFreeP( &pNtk->vVlgPorts );
     Vec_IntFreeP( &pNtk->vNameIds );
     ABC_FREE( pNtk->pWLoadUsed );
     ABC_FREE( pNtk->pName );

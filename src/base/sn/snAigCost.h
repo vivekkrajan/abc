@@ -21,6 +21,7 @@
 #define ABC__base__sn__snAigCost_h
 
 #include "sn.h"
+#include "snProfile.h"
 
 ABC_NAMESPACE_HEADER_START
 
@@ -76,6 +77,8 @@ typedef struct Sn_AigCost_t_
 extern int Sn_AigCostCompute( const sn_design_t * pDesign, unsigned Top, int fAll,
     double FlopArea, double SramArea, Sn_AigCost_t ** ppResult, char * pError, unsigned nError );
 extern int Sn_AigCostComputeProfile( const sn_design_t * pDesign, unsigned Top, int fAll, FILE * pProfile,
+    double FlopArea, double SramArea, Sn_AigCost_t ** ppResult, char * pError, unsigned nError );
+extern int Sn_AigCostComputeMonitored( const sn_design_t * pDesign, unsigned Top, int fAll, sn_profile_t * pMonitor,
     double FlopArea, double SramArea, Sn_AigCost_t ** ppResult, char * pError, unsigned nError );
 extern void Sn_AigCostFree( Sn_AigCost_t * p );
 

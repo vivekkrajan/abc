@@ -101,6 +101,8 @@ static inline long          Scl_LibertyItemId( Scl_Tree_t * p, Scl_Item_t * pIte
 #define Scl_ItemForEachChildName( p, pItem, pChild, pName ) \
     for ( pChild = Scl_LibertyItem(p, pItem->Child); pChild; pChild = Scl_LibertyItem(p, pChild->Next) ) if ( Scl_LibertyCompare(p, pChild->Key, pName) ) {} else
 
+static Mio_SeqLib_t * Scl_LibertyReadSeq( Scl_Tree_t * p, SC_DontUse dont_use );
+
 ////////////////////////////////////////////////////////////////////////
 ///                     FUNCTION DEFINITIONS                         ///
 ////////////////////////////////////////////////////////////////////////
@@ -1937,24 +1939,670 @@ SC_Lib * Abc_SclReadLiberty( char * pFileName, int fVerbose, int fVeryVerbose, S
     SC_Lib * pLib;
     Scl_Tree_t * p;
     Vec_Str_t * vStr;
+    Mio_SeqLib_t * pSeq = NULL;
     p = Scl_LibertyParse( pFileName, fVeryVerbose );
     if ( p == NULL )
         return NULL;
 //    Scl_LibertyParseDump( p, "temp_.lib" );
     // collect relevant data
     vStr = Scl_LibertyReadSclStr( p, fVerbose, fVeryVerbose, dont_use, fSkipMultiOuts );
+    if ( vStr != NULL )
+        pSeq = Scl_LibertyReadSeq( p, dont_use );
     Scl_LibertyStop( p, fVeryVerbose );
     if ( vStr == NULL )
         return NULL;
     // construct SCL data-structure
     pLib = Abc_SclReadFromStr( vStr );
     if ( pLib == NULL )
+    {
+        Mio_SeqFree( pSeq );
         return NULL;
+    }
+    pLib->pSeq = pSeq;
     pLib->pFileName = Abc_UtilStrsav( pFileName );
     Abc_SclLibNormalize( pLib );
     Vec_StrFree( vStr );
 //    printf( "Average slew = %.2f ps\n", Abc_SclComputeAverageSlew(pLib) );
     return pLib;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Copies a Liberty string, removing one pair of enclosing quotes.]
+
+  Description [Unlike Scl_LibertyReadString(), accepts an unbalanced quote
+  and returns such a string unchanged, so malformed input cannot abort.]
+
+  SideEffects [The result is allocated.]
+
+  SeeAlso     []
+
+***********************************************************************/
+static char * Scl_LibertySeqCopy( Scl_Tree_t * p, Scl_Pair_t Pair )
+{
+    char * pBeg = p->pContents + Pair.Beg, * pRes;
+    long nSize = Pair.End > Pair.Beg ? Pair.End - Pair.Beg : 0;
+    if ( nSize >= 2 && pBeg[0] == '\"' && pBeg[nSize-1] == '\"' )
+    {
+        pBeg++;
+        nSize -= 2;
+    }
+    pRes = ABC_ALLOC( char, nSize + 1 );
+    memcpy( pRes, pBeg, (size_t)nSize );
+    pRes[nSize] = 0;
+    return pRes;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Copies the value of the first attribute with the given key.]
+
+  Description [Returns an empty string if there is no such attribute.]
+
+  SideEffects [The result is allocated.]
+
+  SeeAlso     []
+
+***********************************************************************/
+static char * Scl_LibertySeqAttr( Scl_Tree_t * p, Scl_Item_t * pGroup, char * pKey )
+{
+    Scl_Item_t * pAttr;
+    Scl_ItemForEachChildName( p, pGroup, pAttr, pKey )
+        return Scl_LibertySeqCopy( p, pAttr->Head );
+    return Abc_UtilStrsav( (char *)"" );
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Splits a binary sum or product at the top level.]
+
+  Description [Removes white space and parentheses enclosing the whole
+  expression. For a sum, splits at the first top-level '+' or '|'. For a
+  product, splits at the first top-level '*', '&' or white space between
+  two operands (implicit AND). Returns 0 if there is no split point or the
+  parentheses are unbalanced; the first term is set in any case.]
+
+  SideEffects [Modifies the string in place.]
+
+  SeeAlso     []
+
+***********************************************************************/
+static int Scl_LibertySeqSplit( char * pText, int fSum, char ** ppTerms )
+{
+    const char * pSpace = " \t\r\n";
+    char * s, * t, * pEnd;
+    int Depth;
+    while ( 1 )
+    {
+        pText += strspn( pText, pSpace );
+        pEnd = pText + strlen( pText );
+        while ( pEnd > pText && strchr(pSpace, pEnd[-1]) )
+            *--pEnd = 0;
+        if ( *pText != '(' )
+            break;
+        Depth = 0;
+        for ( s = pText; *s; s++ )
+        {
+            if ( *s == '(' )
+                Depth++;
+            else if ( *s == ')' && --Depth == 0 )
+                break;
+        }
+        if ( *s == 0 || s[1] != 0 )
+            break;
+        *s = 0;
+        pText++;
+    }
+    ppTerms[0] = pText;
+    Depth = 0;
+    for ( s = pText; *s; s++ )
+    {
+        if ( *s == '(' )
+            Depth++;
+        else if ( *s == ')' && --Depth < 0 )
+            return 0;
+        if ( Depth )
+            continue;
+        if ( !fSum && strchr(pSpace, *s) )
+        {
+            // white space is an AND only between two operands
+            t = s + strspn( s, pSpace );
+            if ( s == pText || s[-1] == '!' || *t == '*' || *t == '&' || *t == '\'' )
+            {
+                s = t - 1;
+                continue;
+            }
+        }
+        else if ( !strchr(fSum ? "+|" : "*&", *s) )
+            continue;
+        *s = 0;
+        ppTerms[1] = s + 1;
+        return 1;
+    }
+    return 0;
+}
+
+// scan signal types of input pins
+enum { SCL_SEQ_NONE, SCL_SEQ_SCAN_IN, SCL_SEQ_SCAN_IN_INV, SCL_SEQ_SCAN_EN, SCL_SEQ_SCAN_EN_INV };
+
+// Cells beyond these sizes are not described. The pins are compared with each other
+// and the expressions are scanned repeatedly, which is quadratic in these numbers.
+#define SCL_SEQ_PIN_MAX   256   // pins of a described cell
+#define SCL_SEQ_EXPR_MAX 1024   // characters of a data or clock expression
+
+/**Function*************************************************************
+
+  Synopsis    [Finds the pin with the given name in the test_cell groups.]
+
+  Description []
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
+static Scl_Item_t * Scl_LibertySeqTestPin( Scl_Tree_t * p, Scl_Item_t * pCell, char * pName )
+{
+    Scl_Item_t * pTest, * pPin;
+    Scl_ItemForEachChildName( p, pCell, pTest, (char *)"test_cell" )
+        Scl_ItemForEachChildName( p, pTest, pPin, (char *)"pin" )
+        {
+            char * pThis = Scl_LibertySeqCopy( p, pPin->Head );
+            int fFound = !strcmp( pThis, pName );
+            ABC_FREE( pThis );
+            if ( fFound )
+                return pPin;
+        }
+    return NULL;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Returns the scan signal type of an input pin.]
+
+  Description [Uses the signal_type of the pin. If the pin has none, uses
+  the signal_type of the pin with the same name in the test_cell group.]
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
+static int Scl_LibertySeqType( Scl_Tree_t * p, Scl_Item_t * pCell, Scl_Item_t * pPin, char * pName )
+{
+    char * pType;
+    int Type = SCL_SEQ_NONE;
+    if ( !Scl_LibertyItemNum(p, pPin, (char *)"signal_type") )
+        pPin = Scl_LibertySeqTestPin( p, pCell, pName );
+    if ( pPin == NULL )
+        return SCL_SEQ_NONE;
+    pType = Scl_LibertySeqAttr( p, pPin, (char *)"signal_type" );
+    if ( !strcmp(pType, "test_scan_in") )
+        Type = SCL_SEQ_SCAN_IN;
+    else if ( !strcmp(pType, "test_scan_in_inverted") )
+        Type = SCL_SEQ_SCAN_IN_INV;
+    else if ( !strcmp(pType, "test_scan_enable") )
+        Type = SCL_SEQ_SCAN_EN;
+    else if ( !strcmp(pType, "test_scan_enable_inverted") )
+        Type = SCL_SEQ_SCAN_EN_INV;
+    ABC_FREE( pType );
+    return Type;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Assigns the roles of a multiplexer in front of the state.]
+
+  Description [The next state is Sel ? One : Zero for three different
+  input pins. The select becomes SE, one leg SI and the other leg D, so
+  that the next state is (SE ^ fNegScan) ? SI : D. The cell is a scan cell
+  (fScan) only if the library identifies scan: either by the signal types
+  test_scan_enable(_inverted) of the select and test_scan_in of a leg, or,
+  without any signal types and test_cell group, by the pin names SE, SI
+  and D with SE = 1 selecting SI. Otherwise the leg selected by 1 is SI.
+  Signal types that do not fit the multiplexer give an error.]
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
+static const char * Scl_LibertySeqMux( Mio_Seq_t * p, int Sel, int One, int Zero, Vec_Str_t * vTypes, int fTestCell )
+{
+    const char * pMismatch = "scan signal types do not match the next-state multiplexer";
+    int i, ScanIn, TypeSel = Vec_StrEntry( vTypes, Sel ), nScanIn = 0, nScanEn = 0;
+    char Type;
+    Vec_StrForEachEntry( vTypes, Type, i )
+    {
+        nScanIn += Type == SCL_SEQ_SCAN_IN || Type == SCL_SEQ_SCAN_IN_INV;
+        nScanEn += Type == SCL_SEQ_SCAN_EN || Type == SCL_SEQ_SCAN_EN_INV;
+    }
+    if ( nScanIn == 0 && nScanEn == 0 )
+    {
+        ScanIn = One;
+        p->fScan = !fTestCell && !strcmp((char *)Vec_PtrEntry(&p->vPins, Sel), "SE") &&
+            !strcmp((char *)Vec_PtrEntry(&p->vPins, One), "SI") && !strcmp((char *)Vec_PtrEntry(&p->vPins, Zero), "D");
+    }
+    else
+    {
+        if ( nScanIn != 1 || nScanEn != 1 || (TypeSel != SCL_SEQ_SCAN_EN && TypeSel != SCL_SEQ_SCAN_EN_INV) )
+            return pMismatch;
+        if ( Vec_StrEntry(vTypes, One) == SCL_SEQ_SCAN_IN || Vec_StrEntry(vTypes, One) == SCL_SEQ_SCAN_IN_INV )
+            ScanIn = One;
+        else if ( Vec_StrEntry(vTypes, Zero) == SCL_SEQ_SCAN_IN || Vec_StrEntry(vTypes, Zero) == SCL_SEQ_SCAN_IN_INV )
+            ScanIn = Zero;
+        else
+            return pMismatch;
+        if ( Vec_StrEntry(vTypes, ScanIn) == SCL_SEQ_SCAN_IN_INV )
+            return "inverted scan input is not supported";
+        if ( (ScanIn == Zero) != (TypeSel == SCL_SEQ_SCAN_EN_INV) )
+            return "scan enable polarity contradicts the next-state multiplexer";
+        p->fScan = 1;
+    }
+    p->fNegScan = (ScanIn == Zero);
+    Vec_StrWriteEntry( &p->vRoles, Sel, MIO_SEQ_SE );
+    Vec_StrWriteEntry( &p->vRoles, ScanIn, MIO_SEQ_SI );
+    Vec_StrWriteEntry( &p->vRoles, ScanIn == One ? Zero : One, MIO_SEQ_D );
+    return NULL;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Checks that a literal is the state.]
+
+  Description [The state is the first state name or the complement of
+  the second one.]
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
+static int Scl_LibertySeqIsQ( char * pLit, int fNeg, char * pQ, char * pQN )
+{
+    if ( fNeg )
+        return pQN && !strcmp( pLit, pQN );
+    return pQ && !strcmp( pLit, pQ );
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Assigns the pin roles from the functional data expression.]
+
+  Description [Accepts a single literal of an input pin (D or !D), the
+  hold form with feedback from the state (EN ? D : Q or EN ? Q : D, with
+  D possibly complemented), and a multiplexer of two input pins (see
+  Scl_LibertySeqMux). The select appears in both products with opposite
+  polarities; products and literals may come in any order. Returns NULL
+  on success and the reason otherwise. Never guesses a data pin.]
+
+  SideEffects [Modifies the expression in place.]
+
+  SeeAlso     []
+
+***********************************************************************/
+static const char * Scl_LibertySeqData( Mio_Seq_t * p, char * pFunc, char * pQ, char * pQN, Vec_Str_t * vTypes, int fTestCell )
+{
+    const char * pUnsupported = "unsupported or ambiguous functional data expression";
+    char * pTerms[2], * pLits[4], * pName;
+    int Neg[4], i, k, iPin;
+    if ( !Scl_LibertySeqSplit(pFunc, 1, pTerms) )
+    {
+        pName = Mio_SeqParseLit( pTerms[0], &p->fNegData );
+        iPin = Mio_SeqFindPin( p, pName );
+        if ( iPin < 0 || Vec_StrEntry(&p->vRoles, iPin) != MIO_SEQ_IN )
+            return pUnsupported;
+        Vec_StrWriteEntry( &p->vRoles, iPin, MIO_SEQ_D );
+        return NULL;
+    }
+    if ( !Scl_LibertySeqSplit(pTerms[0], 0, pLits) || !Scl_LibertySeqSplit(pTerms[1], 0, pLits+2) )
+        return pUnsupported;
+    for ( i = 0; i < 4; i++ )
+        pLits[i] = Mio_SeqParseLit( pLits[i], Neg+i );
+    for ( i = 0; i < 2; i++ )
+    for ( k = 2; k < 4; k++ )
+    {
+        int One, Zero, Sel, Data, Hold, PinOne, PinZero;
+        if ( Neg[i] == Neg[k] || strcmp(pLits[i], pLits[k]) )
+            continue;
+        // the other literals of the products selected by 1 and by 0
+        One  = (Neg[i] ? k : i) ^ 1;
+        Zero = (Neg[i] ? i : k) ^ 1;
+        Sel  = Mio_SeqFindPin( p, pLits[i] );
+        if ( Sel < 0 || Vec_StrEntry(&p->vRoles, Sel) != MIO_SEQ_IN )
+            continue;
+        // the hold form: the other product selects the state
+        for ( Hold = 0; Hold < 2; Hold++ )
+        {
+            int h = Hold ? One : Zero, d = Hold ? Zero : One;
+            if ( !Scl_LibertySeqIsQ(pLits[h], Neg[h], pQ, pQN) )
+                continue;
+            Data = Mio_SeqFindPin( p, pLits[d] );
+            if ( Data < 0 || Data == Sel || Vec_StrEntry(&p->vRoles, Data) != MIO_SEQ_IN )
+                return pUnsupported;
+            Vec_StrWriteEntry( &p->vRoles, Sel, MIO_SEQ_EN );
+            Vec_StrWriteEntry( &p->vRoles, Data, MIO_SEQ_D );
+            p->fNegEnable = Hold;
+            p->fNegData = Neg[d];
+            return NULL;
+        }
+        // the multiplexer form: two other uncomplemented input pins
+        PinOne  = Mio_SeqFindPin( p, pLits[One] );
+        PinZero = Mio_SeqFindPin( p, pLits[Zero] );
+        if ( Neg[One] || Neg[Zero] || PinOne < 0 || PinZero < 0 || PinOne == Sel || PinZero == Sel || PinOne == PinZero ||
+             Vec_StrEntry(&p->vRoles, PinOne) != MIO_SEQ_IN || Vec_StrEntry(&p->vRoles, PinZero) != MIO_SEQ_IN )
+            continue;
+        return Scl_LibertySeqMux( p, Sel, PinOne, PinZero, vTypes, fTestCell );
+    }
+    return pUnsupported;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Records the first reason why a cell cannot be imported.]
+
+  Description []
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
+static void Scl_LibertySeqFail( Mio_Seq_t * p, const char * pReason )
+{
+    if ( p->pError == NULL )
+        p->pError = pReason;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Describes a cell with a state group.]
+
+  Description [Records the external pins with their roles. A cell with
+  one scalar ff or latch group gets a usable description if the model is
+  supported. Other models (statetable, ff_bank, latch_bank, several state
+  groups, bus pins and so on) get a description with the reason.]
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
+static void Scl_LibertySeqCell( Scl_Tree_t * p, Scl_Item_t * pCell, char * pCellName, Mio_SeqLib_t ** pp )
+{
+    Scl_Item_t * pGroup, * pPin, * pState = NULL;
+    Mio_Seq_t * pSeq = Mio_SeqCreate( pCellName );
+    Vec_Str_t * vTypes;
+    char * pNames, * pQ, * pQN, * pSave = NULL;
+    char * pFunc, * pEvent, * pClock, * pKeyData, * pKeyClock;
+    int fNeg = 0, nGroups = 0, nBanks = 0, nTables = 0;
+    Scl_ItemForEachChild( p, pCell, pGroup )
+    {
+        if ( !Scl_LibertyCompare(p, pGroup->Key, (char *)"ff") || !Scl_LibertyCompare(p, pGroup->Key, (char *)"latch") )
+        {
+            pState = pGroup;
+            nGroups++;
+        }
+        else if ( !Scl_LibertyCompare(p, pGroup->Key, (char *)"ff_bank") || !Scl_LibertyCompare(p, pGroup->Key, (char *)"latch_bank") )
+            nBanks++;
+        else if ( !Scl_LibertyCompare(p, pGroup->Key, (char *)"statetable") )
+            nTables++;
+    }
+    if ( nBanks )
+        pSeq->pError = "multi-bit ff_bank or latch_bank cells are not supported";
+    else if ( nTables && !nGroups )
+        pSeq->pError = "statetable cells are not supported";
+    else if ( nGroups + nTables != 1 )
+        pSeq->pError = "cells with several state groups are not supported";
+    else if ( Scl_LibertyItemNum(p, pCell, (char *)"bus") || Scl_LibertyItemNum(p, pCell, (char *)"bundle") )
+        pSeq->pError = "cells with bus or bundle pins are not supported";
+    else if ( Scl_LibertyItemNum(p, pCell, (char *)"pin") > SCL_SEQ_PIN_MAX )
+        pSeq->pError = "cells with more than 256 pins are not supported";
+    if ( pSeq->pError )
+    {
+        Mio_SeqInsert( pp, pSeq );
+        return;
+    }
+    pSeq->fLatch = !Scl_LibertyCompare( p, pState->Key, (char *)"latch" );
+    pSeq->fAsync = Scl_LibertyItemNum(p, pState, (char *)"clear") || Scl_LibertyItemNum(p, pState, (char *)"preset");
+    // each state name may have its own quotes
+    pNames = Scl_LibertySeqCopy( p, pState->Head );
+    pQ  = Abc_UtilStrtok( pNames, "\" \t\r\n,", &pSave );
+    pQN = Abc_UtilStrtok( NULL, "\" \t\r\n,", &pSave );
+    if ( !pQ || Abc_UtilStrtok(NULL, "\" \t\r\n,", &pSave) || (pQN && !strcmp(pQ, pQN)) )
+        Scl_LibertySeqFail( pSeq, "ambiguous state names" );
+    pKeyData  = (char *)(pSeq->fLatch ? "data_in" : "next_state");
+    pKeyClock = (char *)(pSeq->fLatch ? "enable" : "clocked_on");
+    pSeq->pData   = Scl_LibertySeqAttr( p, pState, pKeyData );
+    pSeq->pClock  = Scl_LibertySeqAttr( p, pState, pKeyClock );
+    pSeq->pClear  = Scl_LibertySeqAttr( p, pState, (char *)"clear" );
+    pSeq->pPreset = Scl_LibertySeqAttr( p, pState, (char *)"preset" );
+    if ( strlen(pSeq->pData) > SCL_SEQ_EXPR_MAX || strlen(pSeq->pClock) > SCL_SEQ_EXPR_MAX )
+    {
+        // keep the texts short enough for the scans below
+        pSeq->pData[0] = pSeq->pClock[0] = 0;
+        Scl_LibertySeqFail( pSeq, "the data or clock expression is too long" );
+    }
+    pFunc  = Abc_UtilStrsav( pSeq->pData );
+    pEvent = Abc_UtilStrsav( pSeq->pClock );
+    pClock = Mio_SeqParseLit( pEvent, &pSeq->fNegClock );
+    if ( Scl_LibertyItemNum(p, pState, pKeyData) != 1 || Scl_LibertyItemNum(p, pState, pKeyClock) != 1 )
+        Scl_LibertySeqFail( pSeq, "unsupported data or clock expression" );
+    if ( Scl_LibertyItemNum(p, pState, (char *)"clocked_on_also") || Scl_LibertyItemNum(p, pState, (char *)"enable_also") ||
+         Scl_LibertyItemNum(p, pState, (char *)"data_in_also") )
+        Scl_LibertySeqFail( pSeq, "clocked_on_also, enable_also and data_in_also are not supported" );
+    vTypes = Vec_StrAlloc( 8 );
+    Scl_ItemForEachChildName( p, pCell, pPin, (char *)"pin" )
+    {
+        char * pName = Scl_LibertySeqCopy( p, pPin->Head );
+        char * pDir = Scl_LibertySeqAttr( p, pPin, (char *)"direction" );
+        int Role = MIO_SEQ_IN, Type = SCL_SEQ_NONE;
+        if ( !strcmp(pDir, "input") )
+        {
+            if ( !strcmp(pName, pClock) )
+                Role = MIO_SEQ_CLK;
+            Type = Scl_LibertySeqType( p, pCell, pPin, pName );
+        }
+        else if ( !strcmp(pDir, "output") )
+        {
+            char * pOut = Scl_LibertySeqAttr( p, pPin, (char *)"function" );
+            char * pLit = strlen(pOut) <= SCL_SEQ_EXPR_MAX ? Mio_SeqParseLit( pOut, &fNeg ) : NULL;
+            if ( pLit == NULL )
+                Scl_LibertySeqFail( pSeq, "an output expression is too long" );
+            else if ( pQ && !strcmp(pLit, pQ) )
+                Role = fNeg ? MIO_SEQ_QN : MIO_SEQ_Q;
+            else if ( pQN && !strcmp(pLit, pQN) )
+                Role = fNeg ? MIO_SEQ_Q : MIO_SEQ_QN;
+            else
+                Scl_LibertySeqFail( pSeq, "output is not a state literal" );
+            ABC_FREE( pOut );
+        }
+        else
+            Scl_LibertySeqFail( pSeq, "unsupported sequential pin direction" );
+        if ( Scl_LibertyItemNum(p, pPin, (char *)"direction") != 1 || Scl_LibertyItemNum(p, pPin, (char *)"function") > 1 )
+            Scl_LibertySeqFail( pSeq, "ambiguous sequential pin" );
+        if ( Scl_LibertyItemNum(p, pPin, (char *)"three_state") )
+            Scl_LibertySeqFail( pSeq, "three-state output" );
+        if ( (pQ && !strcmp(pName, pQ)) || (pQN && !strcmp(pName, pQN)) )
+            Scl_LibertySeqFail( pSeq, "a state name is also a pin name" );
+        Mio_SeqAddPin( pSeq, pName, Role );
+        Vec_StrPush( vTypes, (char)Type );
+        ABC_FREE( pName );
+        ABC_FREE( pDir );
+    }
+    if ( !pSeq->pError && Vec_StrCountEntry(&pSeq->vRoles, MIO_SEQ_CLK) != 1 )
+        pSeq->pError = "the clock or enable is not a single input pin";
+    if ( !pSeq->pError )
+        pSeq->pError = Scl_LibertySeqData( pSeq, pFunc, pQ, pQN, vTypes, Scl_LibertyItemNum(p, pCell, (char *)"test_cell") > 0 );
+    Mio_SeqInsert( pp, pSeq );
+    Vec_StrFree( vTypes );
+    ABC_FREE( pNames );
+    ABC_FREE( pFunc );
+    ABC_FREE( pEvent );
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Checks for a cell with state groups of any kind.]
+
+  Description []
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
+static int Scl_LibertySeqIsState( Scl_Tree_t * p, Scl_Item_t * pCell )
+{
+    Scl_Item_t * pAttr;
+    Scl_ItemForEachChild( p, pCell, pAttr )
+        if ( !Scl_LibertyCompare(p, pAttr->Key, (char *)"ff") ||
+             !Scl_LibertyCompare(p, pAttr->Key, (char *)"latch") ||
+             !Scl_LibertyCompare(p, pAttr->Key, (char *)"statetable") ||
+             !Scl_LibertyCompare(p, pAttr->Key, (char *)"ff_bank") ||
+             !Scl_LibertyCompare(p, pAttr->Key, (char *)"latch_bank") )
+            return 1;
+    return 0;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Returns the constant of a pin of a tie cell.]
+
+  Description [A pin of a tie cell is an output with the function "0" or
+  "1". Returns 0 for other pins, 1 for constant 0, 2 for constant 1, and
+  -1 for an output whose function is too long to be read.]
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
+static int Scl_LibertySeqConstPin( Scl_Tree_t * p, Scl_Item_t * pPin )
+{
+    char * pDir, * pFunc, * pLit;
+    int fNeg, Value = 0;
+    if ( Scl_LibertyItemNum(p, pPin, (char *)"direction") != 1 || Scl_LibertyItemNum(p, pPin, (char *)"function") != 1 || Scl_LibertyItemNum(p, pPin, (char *)"three_state") )
+        return 0;
+    pDir  = Scl_LibertySeqAttr( p, pPin, (char *)"direction" );
+    pFunc = Scl_LibertySeqAttr( p, pPin, (char *)"function" );
+    if ( !strcmp(pDir, "output") && strlen(pFunc) > SCL_SEQ_EXPR_MAX )
+        Value = -1;
+    else if ( !strcmp(pDir, "output") )
+    {
+        pLit = Mio_SeqParseLit( pFunc, &fNeg );
+        if ( !strcmp(pLit, "0") || !strcmp(pLit, "1") )
+            Value = 1 + ((pLit[0] == '1') ^ fNeg);
+    }
+    ABC_FREE( pDir );
+    ABC_FREE( pFunc );
+    return Value;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Describes a tie cell.]
+
+  Description [All pins of a tie cell are outputs with constant functions.
+  The constant of the first pin is that of the description and of every
+  pin with the role Q; pins with the other constant get the role QN.
+  Returns NULL for other cells, and a description with an error for a
+  cell that is too large.]
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
+static Mio_Seq_t * Scl_LibertySeqConst( Scl_Tree_t * p, Scl_Item_t * pCell, char * pCellName )
+{
+    Mio_Seq_t * pTie;
+    Scl_Item_t * pPin;
+    int nPins = Scl_LibertyItemNum( p, pCell, (char *)"pin" ), Value = 0, fLong = 0;
+    if ( nPins == 0 || Scl_LibertyItemNum(p, pCell, (char *)"bus") || Scl_LibertyItemNum(p, pCell, (char *)"bundle") )
+        return NULL;
+    Scl_ItemForEachChildName( p, pCell, pPin, (char *)"pin" )
+    {
+        int ValuePin = Scl_LibertySeqConstPin( p, pPin );
+        if ( ValuePin == 0 )
+            return NULL;
+        fLong |= ValuePin < 0;
+    }
+    pTie = Mio_SeqCreate( pCellName );
+    // a cell beyond the limits is refused with the reason
+    if ( nPins > SCL_SEQ_PIN_MAX )
+        pTie->pError = "cells with more than 256 pins are not supported";
+    else if ( fLong )
+        pTie->pError = "an output expression is too long";
+    if ( pTie->pError )
+        return pTie;
+    Scl_ItemForEachChildName( p, pCell, pPin, (char *)"pin" )
+    {
+        char * pPinName = Scl_LibertySeqCopy( p, pPin->Head );
+        int ValuePin = Scl_LibertySeqConstPin( p, pPin );
+        if ( Value == 0 )
+            Value = ValuePin;
+        Mio_SeqAddPin( pTie, pPinName, ValuePin == Value ? MIO_SEQ_Q : MIO_SEQ_QN );
+        ABC_FREE( pPinName );
+    }
+    pTie->fConst = Value;
+    pTie->pData = Abc_UtilStrsav( (char *)(Value == 1 ? "0" : "1") );
+    return pTie;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Checks the user's exclusion list.]
+
+  Description [Unlike Scl_LibertyReadCellIsDontUse(), ignores the Liberty
+  attribute dont_use, which restricts mapping but not netlist import.]
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
+static int Scl_LibertyReadCellIsExcluded( char * pName, SC_DontUse dont_use )
+{
+    int i;
+    for ( i = 0; i < dont_use.size; i++ )
+        if ( Scl_LibertyGlobMatch(dont_use.dont_use_list[i], pName) )
+            return 1;
+    return 0;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Collects the import-only descriptions of a Liberty library.]
+
+  Description [Describes the cells with state groups of any kind and the
+  tie cells. These cells are not gates of the Mio library derived from
+  the SCL library, whose contents does not change. Skips the cells in the
+  user's exclusion list. Returns NULL if there is nothing to describe.]
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
+static Mio_SeqLib_t * Scl_LibertyReadSeq( Scl_Tree_t * p, SC_DontUse dont_use )
+{
+    Mio_SeqLib_t * pSeq = NULL;
+    Scl_Item_t * pCell;
+    Scl_ItemForEachChildName( p, Scl_LibertyRoot(p), pCell, (char *)"cell" )
+    {
+        char * pName = Scl_LibertySeqCopy( p, pCell->Head );
+        Mio_Seq_t * pTie;
+        if ( !Scl_LibertyReadCellIsExcluded(pName, dont_use) )
+        {
+            if ( Scl_LibertySeqIsState(p, pCell) )
+                Scl_LibertySeqCell( p, pCell, pName, &pSeq );
+            else if ( (pTie = Scl_LibertySeqConst(p, pCell, pName)) )
+                Mio_SeqInsert( &pSeq, pTie );
+        }
+        ABC_FREE( pName );
+    }
+    return pSeq;
 }
 
 /**Function*************************************************************

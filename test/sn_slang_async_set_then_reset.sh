@@ -56,6 +56,21 @@ if "$SN" -c -V -M top -o plain.sn set_first.sv > plain.log 2>&1; then
     fail "-c without -x accepted a set tested before the reset"
 fi
 if "$SN" -x -V -M top -o x.sn set_first.sv > x.log 2>&1; then fail "-x without -c was accepted"; fi
+if "$SN" -c -W -V -M top -o dw.sn set_first.sv > dw.log 2>&1; then fail "-W enabled approximation"; fi
+# Conversely, -x must not enable the missing DesignWare models supplied by -W.
+cat > add.sv <<'SV'
+module top(input wire [1:0] a, b, output wire [2:0] y);
+  DW01_add #(2) u(a, b, 1'b0, y[1:0], y[2]);
+endmodule
+SV
+if "$SN" -s -c -x -M top -o add.sn add.sv > add.log 2>&1; then fail "-x supplied DW01_add"; fi
+"$SN" -s -W -M top -o add.sn add.sv > add.log 2>&1 || { cat add.log; fail "-W did not supply DW01_add"; }
+grep -q 'two-state arithmetic model for DW01_add' add.log || { cat add.log; fail "missing model diagnostic"; }
+for mask in x0 z0; do
+    sed "s/q <= '0/q <= 2'b$mask/" set_first.sv > masked.sv
+    if "$SN" -c -x -V -M top -o masked.sn masked.sv > masked.log 2>&1; then fail "treated $mask as reset"; fi
+    grep -q 'asynchronous controls require' masked.log || { cat masked.log; fail "wrong $mask diagnostic"; }
+done
 for v in set_first set_first_ref; do
     "$SN" -c -x -V -M top -o "$v.sn" "$v.sv" > "$v.sn.log" 2>&1 || { cat "$v.sn.log"; fail "sn failed on $v.sv"; }
 done
@@ -72,4 +87,36 @@ cat > cec.abc <<EOF
 EOF
 "$ABC" -f cec.abc > cec.log 2>&1 || { cat cec.log; fail "abc failed on the equivalence check"; }
 grep -q 'Networks are equivalent' cec.log || { cat cec.log; fail "set-first register differs from the reference"; }
+
+# Combinational CEC alone does not check the asynchronous control pins.
+if command -v iverilog >/dev/null && command -v vvp >/dev/null; then
+    printf '@read -M top set_first.sn\n@write mapped.v\n' > export.abc
+    "$ABC" -f export.abc > export.log 2>&1 || { cat export.log; fail "export failed"; }
+    cat > tb.sv <<'SV'
+module tb;
+  reg clk = 0, set_n = 1, rst = 0;
+  wire [1:0] q;
+  top dut(.clk(clk), .set_n(set_n), .rst(rst), .d(2'b01), .q(q));
+  initial begin
+    #1 clk = 1; #1 clk = 0;
+    if (q !== 2'b01) $fatal(1, "data");
+    rst = 1; #1;
+    if (q !== 2'b00) $fatal(1, "reset alone");
+    // Assert set first for overlap. Asserting it during reset races the
+    // gated reset in exported Verilog and is simulator-dependent.
+    rst = 0; #1 set_n = 0; #1;
+    if (q !== 2'b11) $fatal(1, "set alone");
+    rst = 1; #1;
+    if (q !== 2'b11) $fatal(1, "set priority");
+    // This release behavior is the documented approximation.
+    set_n = 1; #1;
+    if (q !== 2'b00) $fatal(1, "gated reset");
+  end
+endmodule
+SV
+    iverilog -g2012 -s tb -o sim mapped.v tb.sv
+    vvp sim
+else
+    echo "SKIP: asynchronous pin simulation requires iverilog and vvp"
+fi
 echo "PASS"
