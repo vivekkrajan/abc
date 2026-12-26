@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Regression test: an array written by always_ff blocks on different clocks and read at constant
-# indices (including a word nobody writes) stays a memory by default. Legacy mode (-c) imports it
-# as one register per written word and warns that unwritten words are approximated.
+# indices (including a word nobody writes) stays a memory unless -c -x explicitly approximates it.
 #
 # Run from the repository root; needs ABC_USE_SLANG=1 binaries (abc and sn).
 
@@ -30,16 +29,27 @@ module top (input logic clka, clkb, input logic [1:0] d, output logic [1:0] q);
 endmodule
 EOT
 
-"$SN" -V -M top -o strict.sn dut.sv > strict.log 2>&1 || { cat strict.log; fail "default import failed"; }
-"$SN" -c -V -M top -o legacy.sn dut.sv > legacy.log 2>&1 || { cat legacy.log; fail "legacy import failed"; }
-grep -q "split-clock memory 'mem'" legacy.log || { cat legacy.log; fail "missing legacy warning"; }
-if grep -q "split-clock memory" strict.log; then fail "default import warned"; fi
+check() {
+    src=$1; expected=$2; warn=$3; shift 3
+    "$SN" "$@" -V -M top -o dut.sn "$src" > sn.log 2>&1 || { cat sn.log; fail "import $src $*"; }
+    warnings=$(grep -c "split-clock memory 'mem'" sn.log || true)
+    test "$warnings" = "$warn" || { cat sn.log; fail "unexpected warning count for $src $*"; }
+    printf '@read -M top dut.sn\n@ps\n' > t.abc
+    "$ABC" -f t.abc > t.log 2>&1 || { cat t.log; fail "read $src $*"; }
+    grep -Eq "$expected" t.log || { cat t.log; fail "wrong representation for $src $*"; }
+}
 
-printf '@read -M top strict.sn\n@ps\n' > s.abc
-printf '@read -M top legacy.sn\n@ps\n' > l.abc
-"$ABC" -f s.abc > s.log 2>&1 || { cat s.log; fail "default design did not read"; }
-"$ABC" -f l.abc > l.log 2>&1 || { cat l.log; fail "legacy design did not read"; }
-grep -Eq 'mem = +1/' s.log || { cat s.log; fail "default design lost its memory"; }
-grep -Eq 'reg = +2/' l.log || { cat l.log; fail "legacy design has no per-word registers"; }
+if "$SN" -x -V -M top -o invalid.sn dut.sv > invalid.log 2>&1; then fail "-x alone was accepted"; fi
+check dut.sv 'mem = +1/' 0
+check dut.sv 'mem = +1/' 0 -c
+check dut.sv 'mem = +1/' 0 -c -W
+check dut.sv 'reg = +2/' 1 -c -x
+check dut.sv 'reg = +2/' 1 -c -x -W
+
+# No warning for an exact split, and no approximate split for a dynamic address.
+sed 's/ \^ mem\[2\]//' dut.sv > exact.sv
+sed 's/mem\[2\]/mem[d]/' dut.sv > dynamic.sv
+check exact.sv 'reg = +2/' 0 -c -x
+check dynamic.sv 'mem = +1/' 0 -c -x
 
 echo "PASS"

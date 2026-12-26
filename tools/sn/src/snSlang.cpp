@@ -55,6 +55,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -1036,6 +1037,7 @@ struct ModuleImporter
     std::unordered_map<sn_obj_id_t, sn_obj_id_t> constant_z_masks;
     bool memories_from_attributes_only = false;
     bool legacy = false;
+    bool approximate = false;
     bool preserve_metadata = false;
     sn_slang_assertion_policy_t assertion_policy = SN_SLANG_ASSERT_WARN;
 
@@ -5825,28 +5827,36 @@ struct ModuleImporter
 
         /**Function*************************************************************
 
-          Synopsis    [Checks that no read can see unwritten state in a split-clock bank.]
+          Synopsis    [Checks whether a split-clock bank can use per-word registers.]
 
         ***********************************************************************/
-        bool split_sparse(const ValueSymbol* symbol, const Type& element, bool legacy = false) const
+        bool split_sparse(const ValueSymbol* symbol, const Type& element) const
         {
             auto it = sparse.find(symbol);
             if (it == sparse.end() || importer.preserve_state)
                 return false;
             const auto& access = it->second;
-            if (legacy && access.split_clocks)
-            {
-                importer.warn_legacy_split_memory(*symbol);
-                return true;
-            }
             if (access.unsupported || !access.split_clocks || access.reads.empty())
                 return false;
+            bool incomplete = false;
             for (const auto& [index, word] : access.members)
-                if (word.bits != width(element) || whole_writers.contains(SelectedValue{symbol, index}))
+            {
+                if (whole_writers.contains(SelectedValue{symbol, index}))
                     return false;
+                if (word.bits != width(element))
+                    incomplete = true;
+            }
             for (int64_t index : access.reads)
                 if (!access.members.contains(index) && !whole_writers.contains(SelectedValue{symbol, index}))
+                    incomplete = true;
+            if (incomplete)
+            {
+                if (!importer.approximate)
                     return false;
+                std::fprintf(stderr, "sn-slang: warning: approximating split-clock memory '%.*s' as registers; "
+                                     "unwritten bits may read as zero\n",
+                             int(symbol->name.size()), symbol->name.data());
+            }
             return true;
         }
 
@@ -6276,14 +6286,6 @@ struct ModuleImporter
         return count;
     }
 
-    void warn_legacy_split_memory(const ValueSymbol& symbol) const
-    {
-        std::fprintf(stderr,
-                     "sn-slang: warning: legacy mode imports split-clock memory '%.*s' as registers even if unwritten "
-                     "or partially written words are observable\n",
-                     int(symbol.name.size()), symbol.name.data());
-    }
-
     bool prepare_memories()
     {
         MemoryEligibility eligibility(*this);
@@ -6302,12 +6304,12 @@ struct ModuleImporter
             const Type* element_type = array_type.getArrayElementType();
             ConstantRange range = array_type.getFixedRange();
             // Give fixed banks independent register drivers for their fields.
-            // Preserve unwritten state unless no read can observe it.
+            // Only -c -x may approximate observable unwritten state.
             auto fixed = eligibility.fixed_words.find(symbol);
             if (element_type && !element_type->isUnpackedArray() && !memory_hints.contains(symbol) &&
-                fixed != eligibility.fixed_words.end() &&
-                (fixed->second.size() == range.width() || eligibility.split_sparse(symbol, *element_type, legacy)) &&
-                !eligibility.keep_memory.contains(symbol) && !eligibility.initial.symbols.contains(symbol))
+                fixed != eligibility.fixed_words.end() && !eligibility.keep_memory.contains(symbol) &&
+                !eligibility.initial.symbols.contains(symbol) &&
+                (fixed->second.size() == range.width() || eligibility.split_sparse(symbol, *element_type)))
                 continue;
             uint32_t bits = element_type ? width(*element_type) : 0;
             if (!element_type || !bits || range.fullWidth() > UINT32_MAX)
@@ -13533,6 +13535,60 @@ static constexpr Flags sn_unused_code_flag()
         return Flags::IgnoreUninstantiatedModules;
 }
 
+/**Function*************************************************************
+
+  Synopsis    [Supplies optional two-state arithmetic models for missing modules.]
+
+  Description [Use ordinary RTL elaboration for port binding, parameter
+               specialization and width checks. Explicit source and library
+               definitions take precedence. Require explicit dimensions.]
+
+***********************************************************************/
+static void add_dw_models(driver::Driver& driver, std::set<std::string_view>& models)
+{
+    sn_slang_liberty::Scan scan;
+    for (const auto& tree : driver.syntaxTrees)
+        tree->root().visit(scan);
+    std::string source;
+    auto supply = [&](const char* name, const char* rtl) {
+        if (scan.definitions.contains(name) ||
+            std::none_of(scan.instances.begin(), scan.instances.end(),
+                         [name](auto* inst) { return inst->type.valueText() == name; }))
+            return;
+        source += rtl;
+        models.emplace(name);
+    };
+    supply("DW01_add", R"(
+module DW01_add #(parameter integer width) (
+    input wire [width-1:0] A, B, input wire CI, output wire [width-1:0] SUM, output wire CO);
+    if (width <= 0) $error("DW01_add requires positive width");
+    assign {CO, SUM} = {1'b0, A} + {1'b0, B} + CI;
+endmodule
+)");
+    supply("DW02_mult", R"(
+module DW02_mult #(parameter integer A_width, B_width) (
+    input wire [A_width-1:0] A, input wire [B_width-1:0] B, input wire TC,
+    output wire [A_width+B_width-1:0] PRODUCT);
+    if (A_width <= 0 || B_width <= 0) $error("DW02_mult requires positive widths");
+    wire signed [A_width:0] x = {TC & A[A_width-1], A};
+    wire signed [B_width:0] y = {TC & B[B_width-1], B};
+    assign PRODUCT = x * y;
+endmodule
+)");
+    supply("DW02_sum", R"(
+module DW02_sum #(parameter integer num_inputs, input_width) (
+    input wire [num_inputs*input_width-1:0] INPUT, output reg [input_width-1:0] SUM);
+    if (num_inputs <= 0 || input_width <= 0) $error("DW02_sum requires positive dimensions");
+    always @* begin
+        SUM = 0;
+        for (integer i = 0; i < num_inputs; i = i + 1)
+            SUM = SUM + INPUT[i*input_width +: input_width];
+    end
+endmodule
+)");
+    sn_slang_liberty::add_library_source(driver, source, "<SN arithmetic models>");
+}
+
 static sn_design_t* read_files_top(int file_count, const char* const* file_paths, const char* top_module,
                                    int define_count, const char* const* defines, int blackbox_count,
                                    const char* const* blackboxes, bool blackbox_empty_modules,
@@ -13548,7 +13604,7 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
                                    int library_map_count = 0, const char* const* library_maps = nullptr,
                                    bool systemverilog_all = false,
                                    int library_unit_count = 0, const char* const* library_units = nullptr,
-                                   bool legacy = false)
+                                   bool legacy = false, bool dw_models = false, bool approximate = false)
 {
     using clock = std::chrono::steady_clock;
     if (timing)
@@ -13718,6 +13774,9 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
         return nullptr;
     std::unique_ptr<sn_library_t, decltype(&sn_library_release)> library(parsed_library, sn_library_release);
 
+    std::set<std::string_view> supplied_models;
+    if (dw_models)
+        add_dw_models(driver, supplied_models);
     auto parse_end = clock::now();
 
     if (legacy)
@@ -13761,6 +13820,10 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
     for (const InstanceBodySymbol* body : bodies)
     {
         std::string_view name = body->getDefinition().name;
+        // Report once per reachable model, even with multiple specializations.
+        if (!supplied_models.empty() && supplied_models.erase(name) && !named_blackboxes.contains(std::string(name)))
+            std::fprintf(stderr, "sn-slang: -W provides a two-state arithmetic model for %.*s\n",
+                         int(name.size()), name.data());
         if (name.size() >= 5 && name.compare(0, 5, "__sn_") == 0)
         {
             std::fprintf(stderr,
@@ -13860,6 +13923,7 @@ lower_modules:
                                 memories_from_attributes_only, preserve_metadata, assertion_policy);
         importer.preserve_state = preserve_state;
         importer.legacy = legacy;
+        importer.approximate = approximate;
         importer.add_module_metadata(*body);
         auto stage_start = clock::now();
         auto report_stage = [&](const char* stage) {
@@ -14052,6 +14116,11 @@ extern "C" sn_design_t* sn_slang_read_files_top_options_timed(int file_count, co
 {
     const sn_slang_options_t empty = {};
     options = options ? options : &empty;
+    if (options->approximate && !options->legacy)
+    {
+        std::fprintf(stderr, "sn-slang: approximate import requires legacy mode\n");
+        return nullptr;
+    }
     return read_files_top(file_count, file_paths, top_module, options->define_count, options->defines,
                           options->blackbox_count, options->blackboxes, options->blackbox_empty_modules,
                           options->memories_from_attributes_only, options->preserve_metadata,
@@ -14061,7 +14130,7 @@ extern "C" sn_design_t* sn_slang_read_files_top_options_timed(int file_count, co
                           options->library_source_count, options->library_sources, options->port_layout_file,
                           options->preserve_state, options->library_map_count, options->library_maps,
                           options->systemverilog_all, options->library_unit_count,
-                          options->library_units, options->legacy);
+                          options->library_units, options->legacy, options->dw_models, options->approximate);
 }
 
 extern "C" bool sn_slang_write_binary_files_top_options_timed(int file_count, const char* const* file_paths,

@@ -216,6 +216,7 @@ struct Abc_Ntk_t_
     Vec_Int_t *       vNameIds;      // name IDs
     Vec_Int_t *       vFins;         // obj/type info
     Vec_Int_t *       vOrigNodeIds;  // original node IDs
+    Vec_Str_t *       vVlgPorts;     // packed Verilog ports saved by read_verilog2
 };
 
 struct Abc_Des_t_ 

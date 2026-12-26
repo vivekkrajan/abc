@@ -4957,7 +4957,7 @@ int Abc_CommandAbc9PutOnTop( Abc_Frame_t * pAbc, int argc, char ** argv )
         Abc_Print( -1, "Abc_CommandAbc9PutOnTop(): Computing the resulting AIS has failed.\n" );
         return 0;
     }    
-    Abc_FrameUpdateGia( pAbc, pMan );
+    Abc_FrameUpdateGiaRead( pAbc, pMan );
     return 0;
 usage:
     Abc_Print( -2, "usage: &putontop [-vh] <file[1]> <file[2]> ...  <file[N]>\n" );

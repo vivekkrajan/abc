@@ -22,6 +22,7 @@
 #define ABC__base__sn__snMiniGate_h
 
 #include "snMiniLut.h"
+#include "snProfile.h"
 
 ABC_NAMESPACE_HEADER_START
 
@@ -38,7 +39,7 @@ static inline sn_module_id_t sn_design_add_gate_module_impl(sn_design_t* design,
                                                         const sn_blast_boundary_t* boundary,
                                                         sn_gate_id_resolver_t resolver, void* resolver_context,
                                                         const char* module_name, sn_gate_validate_t validate,
-                                                        sn_gate_construct_t construct, bool reuse_scalars)
+                                                        sn_gate_construct_t construct, bool reuse_scalars, sn_profile_t* profile)
 {
     assert(design && source_top_id < design->modules.size && mapping && boundary && resolver && module_name);
     // The legacy resolver uses Mio IDs; a bound constructor must explicitly
@@ -121,6 +122,7 @@ static inline sn_module_id_t sn_design_add_gate_module_impl(sn_design_t* design,
         return SN_INVALID_ID;
     }
 
+    sn_profile_phase(profile, "inputs");
     const sn_module_t* source = sn_design_get_module_const(design, source_top_id);
     sn_module_id_t result_id = sn_design_add_module(design, module_name);
     sn_module_t* result = sn_design_get_module(design, result_id);
@@ -143,6 +145,7 @@ static inline sn_module_id_t sn_design_add_gate_module_impl(sn_design_t* design,
     regs.reuse_scalars = reuse_scalars;
     for (uint32_t i = 0; i < ci_count; i++)
     {
+        if (profile && !(i & 4095)) sn_profile_progress(profile, "inputs", "bits", i, ci_count);
         sn_blast_boundary_bit_t bit = sn_vec_at(sn_blast_boundary_bit_t, &boundary->cis, i);
         if (bit.kind == SN_BLAST_BOUNDARY_TOP_PI)
         {
@@ -160,9 +163,10 @@ static inline sn_module_id_t sn_design_add_gate_module_impl(sn_design_t* design,
     }
 
     gate_name = gate_names;
-
+    sn_profile_phase(profile, "construct");
     for (uint32_t i = 0; i < node_count; i++)
     {
+        if (profile && !(i & 4095)) sn_profile_progress(profile, "construct", "nodes", i, node_count);
         uint32_t count = fanin_counts[i];
         sn_obj_id_t* fanins = count ? (sn_obj_id_t*)malloc(sizeof(sn_obj_id_t) * count) : NULL;
         assert(fanins || count == 0);
@@ -178,6 +182,7 @@ static inline sn_module_id_t sn_design_add_gate_module_impl(sn_design_t* design,
         gate_name += strlen(gate_name) + 1;
     }
 
+    sn_profile_phase(profile, "reconnect");
     uint32_t co_index = 0;
     for (size_t i = 0; i < source->type_objects[SN_PO].size; i++)
     {
@@ -203,6 +208,7 @@ static inline sn_module_id_t sn_design_add_gate_module_impl(sn_design_t* design,
     for (uint32_t i = 0; i < co_count; i++)
     {
         assert(output_indices[i] < ci_count + node_count);
+        if (profile && !(i & 4095)) sn_profile_progress(profile, "reconnect", "bits", i, co_count);
         co_drivers[i] = objects[output_indices[i]];
     }
     sn_boundary_regs_finish(&regs, co_drivers);
@@ -214,9 +220,11 @@ static inline sn_module_id_t sn_design_add_gate_module_impl(sn_design_t* design,
     free(gate_ids);
     free(objects);
     free(top_inputs);
+    sn_profile_phase(profile, "reorder");
     if (!sn_module_is_topo(result))
         sn_design_reorder_module_topo(design, result_id);
     assert(sn_module_is_topo(sn_design_get_module_const(design, result_id)));
+    sn_profile_phase(profile, "cleanup");
     return result_id;
 }
 
@@ -227,7 +235,7 @@ static inline sn_module_id_t sn_design_add_gate_module(sn_design_t* design, sn_m
                                                         const char* module_name)
 {
     return sn_design_add_gate_module_impl(design, source_top_id, mapping, mapping_count, boundary,
-        resolver, resolver_context, module_name, NULL, NULL, false);
+        resolver, resolver_context, module_name, NULL, NULL, false, NULL);
 }
 
 // Bound resolvers validate every referenced cell before this helper creates a
@@ -241,7 +249,7 @@ static inline sn_module_id_t sn_design_add_bound_gate_module(sn_design_t* design
 {
     assert(design->library && validate && construct);
     return sn_design_add_gate_module_impl(design, source_top_id, mapping, mapping_count, boundary,
-        resolver, resolver_context, module_name, validate, construct, false);
+        resolver, resolver_context, module_name, validate, construct, false, NULL);
 }
 
 ABC_NAMESPACE_HEADER_END

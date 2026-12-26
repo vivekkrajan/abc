@@ -590,6 +590,8 @@ struct sn_design_t
     sn_library_t* library;
     void *placement;
     const sn_place_hooks_t *placement_hooks;
+    // Temporary bounds during stable-ID mapping. Neither is copied or serialized.
+    size_t rebuild_modules, rebuild_names;
 };
 
 // For rebuilds that have an explicit source copy map. Unmapped replacements
@@ -1011,13 +1013,22 @@ static inline sn_module_id_t sn_design_add_module_name_id(sn_design_t* design, s
     return id;
 }
 
+// During a mapping pass the original definitions keep their names. Only the
+// appended scratch modules can have a name interned after the pass started.
+static inline size_t sn_design_name_start(const sn_design_t* design, sn_name_id_t name)
+{
+    return name >= design->rebuild_names ? design->rebuild_modules : 0;
+}
+
 static inline sn_module_id_t sn_design_add_module(sn_design_t* design, const char* name)
 {
     assert(design);
     assert(name);
+    size_t names = design->names.names.size;
     sn_name_id_t name_id = sn_name_intern(&design->names, name);
-    for (size_t i = 0; i < design->modules.size; i++)
-        assert(sn_vec_at(sn_module_t*, &design->modules, i)->name != name_id);
+    if (name_id < names)
+        for (size_t i = sn_design_name_start(design, name_id); i < design->modules.size; i++)
+            assert(sn_vec_at(sn_module_t*, &design->modules, i)->name != name_id);
     return sn_design_add_module_name_id(design, name_id);
 }
 
@@ -1042,7 +1053,7 @@ static inline sn_module_id_t sn_design_find_module(const sn_design_t* design, co
     sn_name_id_t name_id = sn_name_find(&design->names, name);
     if (name_id == SN_INVALID_ID)
         return SN_INVALID_ID;
-    for (sn_module_id_t id = 0; id < design->modules.size; id++)
+    for (sn_module_id_t id = (sn_module_id_t)sn_design_name_start(design, name_id); id < design->modules.size; id++)
         if (sn_design_get_module_const(design, id)->name == name_id)
             return id;
     return SN_INVALID_ID;
@@ -1109,7 +1120,8 @@ static inline sn_design_t* sn_design_dup(const sn_design_t* source)
     for (sn_module_id_t module_id = 0; module_id < source->modules.size; module_id++)
     {
         const sn_module_t* old_module = sn_design_get_module_const(source, module_id);
-        sn_module_id_t new_id = sn_design_add_module(target, sn_name_get(&source->names, old_module->name));
+        // All name IDs were preserved above. The source already has unique definitions.
+        sn_module_id_t new_id = sn_design_add_module_name_id(target, old_module->name);
         assert(new_id == module_id);
         sn_module_t* new_module = sn_design_get_module(target, new_id);
         sn_module_dup_contents(new_module, old_module);
@@ -2760,10 +2772,35 @@ static inline sn_obj_id_t sn_obj_dup(const sn_module_t* source, sn_obj_id_t old_
     return new_object;
 }
 
+// Only for passes that replace definitions in place, preserving names and
+// leaving no new copy maps in the original slots. The filtered FF copy sets
+// a map on its source just before destroying that source. If a caller retains
+// older maps, keep the general invalidation path for the entire pass.
+static inline void sn_design_begin_rebuild(sn_design_t* design)
+{
+    assert(!design->rebuild_modules);
+    for (size_t i = 0; i < design->modules.size; ++i)
+        if (sn_vec_at(sn_module_t*, &design->modules, i)->copy_module != SN_INVALID_ID)
+            return;
+    design->rebuild_modules = design->modules.size;
+    design->rebuild_names = design->names.names.size;
+}
+
+static inline void sn_design_end_rebuild(sn_design_t* design)
+{
+#ifndef NDEBUG
+    // The original slots skipped during invalidation must still have no copy maps.
+    assert(design->rebuild_modules <= design->modules.size);
+    for (size_t i = 0; i < design->rebuild_modules; ++i)
+        assert(sn_vec_at(sn_module_t*, &design->modules, i)->copy_module == SN_INVALID_ID);
+#endif
+    design->rebuild_modules = design->rebuild_names = 0;
+}
+
 static inline void sn_design_invalidate_copies_to_module_except(sn_design_t* design, sn_module_id_t module_id,
                                                                 const sn_module_t* preserve)
 {
-    for (size_t i = 0; i < design->modules.size; i++)
+    for (size_t i = design->rebuild_modules; i < design->modules.size; i++)
     {
         sn_module_t* module = sn_vec_at(sn_module_t*, &design->modules, i);
         if (!module || module == preserve || module->copy_module != module_id)

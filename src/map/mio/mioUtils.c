@@ -58,6 +58,7 @@ void Mio_LibraryDelete( Mio_Library_t * pLib )
     // free the bindings of nodes to gates from this library for all networks
     Abc_FrameUnmapAllNetworks( Abc_FrameGetGlobalFrame() );
     // free the library
+    Mio_SeqFree( pLib->pSeq );
     ABC_FREE( pLib->pName );
     Mio_LibraryForEachGateSafe( pLib, pGate, pGate2 )
         Mio_GateDelete( pGate );
@@ -829,13 +830,13 @@ Mio_Cell2_t * Mio_CollectRootsNew2( Mio_Library_t * pLib, int nInputs, int * pnG
     ABC_FREE( pHash );
     ABC_FREE( ppCells0 );
     if ( ppCells[0].pName == NULL )
-        { printf( "Error: Cannot find constant 0 gate in the library.\n" ); return NULL; }
+        { printf( "Error: Cannot find constant 0 gate in the library.\n" ); ABC_FREE( ppCells ); return NULL; }
     if ( ppCells[1].pName == NULL )
-        { printf( "Error: Cannot find constant 1 gate in the library.\n" ); return NULL; }
+        { printf( "Error: Cannot find constant 1 gate in the library.\n" ); ABC_FREE( ppCells ); return NULL; }
     if ( ppCells[2].pName == NULL )
-        { printf( "Error: Cannot find buffer gate in the library.\n" );     return NULL; }
+        { printf( "Error: Cannot find buffer gate in the library.\n" );     ABC_FREE( ppCells ); return NULL; }
     if ( ppCells[3].pName == NULL )
-        { printf( "Error: Cannot find inverter gate in the library.\n" );   return NULL; }
+        { printf( "Error: Cannot find inverter gate in the library.\n" );   ABC_FREE( ppCells ); return NULL; }
     // sort by delay
     if ( iCell > 5 ) 
     {
