@@ -58,6 +58,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <map>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -979,6 +980,17 @@ struct ModuleImporter
     std::unordered_map<const ValueSymbol*, std::vector<PartialDriver>> partial_value_drivers;
     std::unordered_map<SelectedValue, std::vector<PartialDriver>, SelectedValueHash> partial_selected_drivers;
     std::unordered_set<const AssignmentExpression*> lowering_structured;
+    // Reads of a field whose drivers are bound after the structured assignment that is being lowered. The buffer is
+    // connected to the field's own drivers by close_field_forwards(), so no loop is needed.
+    struct FieldForward
+    {
+        const ValueSymbol* root;
+        uint32_t offset;
+        uint32_t bits;
+        bool is_signed;
+        sn_obj_id_t placeholder;
+    };
+    std::vector<FieldForward> field_forwards;
     std::unordered_set<const AssignmentExpression*> lowered_structured;
     std::vector<std::pair<const ValueSymbol*, const Expression*>> variable_initializers;
     std::unordered_set<const ValueSymbol*> collected_declaration_initializers;
@@ -2687,6 +2699,123 @@ struct ModuleImporter
                root == &symbol && start == offset;
     }
 
+    // Recognizes a right-hand side in which every read of the symbol is a same-width constant slice used lane by
+    // lane (through ?:, ~ and bitwise operators) with one common nonzero shift. Bit i of the driven range then
+    // depends only on bit i + shift of the same range, so the dependencies are acyclic at the bit level. Any other
+    // use of the symbol makes the dependencies unknown or cyclic.
+    bool lane_shifted_reads(const Expression& expr, const ValueSymbol& symbol, uint32_t driven_offset,
+                            uint32_t width, std::vector<const Expression*>& reads, int64_t& shift)
+    {
+        auto reads_symbol = [&](const Expression& e) {
+            bool read = false;
+            e.visitSymbolReferences([&](const Expression&, const Symbol& ref) {
+                if (&ref == &symbol)
+                    read = true;
+            });
+            return read;
+        };
+        if (!reads_symbol(expr))
+            return true;
+        if (const auto* conversion = expr.as_if<ConversionExpression>())
+            return conversion->operand().type->getBitWidth() == conversion->type->getBitWidth() &&
+                   lane_shifted_reads(conversion->operand(), symbol, driven_offset, width, reads, shift);
+        if (const auto* conditional = expr.as_if<ConditionalExpression>())
+        {
+            for (const auto& condition : conditional->conditions)
+                if (reads_symbol(*condition.expr))
+                    return false;
+            return lane_shifted_reads(conditional->left(), symbol, driven_offset, width, reads, shift) &&
+                   lane_shifted_reads(conditional->right(), symbol, driven_offset, width, reads, shift);
+        }
+        if (const auto* unary = expr.as_if<UnaryExpression>())
+            return unary->op == UnaryOperator::BitwiseNot &&
+                   lane_shifted_reads(unary->operand(), symbol, driven_offset, width, reads, shift);
+        if (const auto* binary = expr.as_if<BinaryExpression>())
+        {
+            if (binary->op != BinaryOperator::BinaryAnd && binary->op != BinaryOperator::BinaryOr &&
+                binary->op != BinaryOperator::BinaryXor && binary->op != BinaryOperator::BinaryXnor)
+                return false;
+            return lane_shifted_reads(binary->left(), symbol, driven_offset, width, reads, shift) &&
+                   lane_shifted_reads(binary->right(), symbol, driven_offset, width, reads, shift);
+        }
+        const auto* range = expr.as_if<RangeSelectExpression>();
+        if (!range || range->getSelectionKind() != RangeSelectionKind::Simple)
+            return false;
+        std::string error;
+        auto source = analyze_lvalue(*range, error);
+        const ValueSymbol* root = nullptr;
+        uint32_t start = 0;
+        if (!source || source->width != width || !static_lvalue_span(*source, root, start) || root != &symbol)
+            return false;
+        int64_t this_shift = int64_t(start) - int64_t(driven_offset);
+        if (!this_shift || (!reads.empty() && this_shift != shift))
+            return false;
+        reads.push_back(range);
+        shift = this_shift;
+        return true;
+    }
+
+    // True when an assignment of the symbol is being lowered and none of those assignments drives a bit of the range.
+    bool only_disjoint_structured_in_flight(const ValueSymbol& symbol, uint32_t offset, uint32_t bits)
+    {
+        auto drivers = structured_drivers.find(&symbol);
+        if (drivers == structured_drivers.end())
+            return false;
+        bool in_flight = false;
+        for (const AssignmentExpression* assignment : drivers->second)
+        {
+            if (!lowering_structured.contains(assignment))
+                continue;
+            std::string error;
+            auto lvalue = analyze_lvalue(assignment->left(), error);
+            const ValueSymbol* root = nullptr;
+            uint32_t driver_offset = 0;
+            if (!lvalue || !static_lvalue_span(*lvalue, root, driver_offset) || root != &symbol)
+                return false;
+            if (uint64_t(offset) < uint64_t(driver_offset) + lvalue->width &&
+                uint64_t(driver_offset) < uint64_t(offset) + bits)
+                return false;
+            in_flight = true;
+        }
+        return in_flight;
+    }
+
+    sn_obj_id_t forward_field_read(const ValueSymbol& root, uint32_t offset, uint32_t bits, bool is_signed)
+    {
+        for (const FieldForward& forward : field_forwards)
+            if (forward.root == &root && forward.offset == offset && forward.bits == bits)
+                return forward.placeholder;
+        std::string name = local_name(root) + "[" + std::to_string(offset) + "+:" + std::to_string(bits) + "]";
+        sn_obj_id_t placeholder = sn_module_add_named_obj(module, SN_BUF, bits, is_signed, 1, name.c_str());
+        field_forwards.push_back({&root, offset, bits, is_signed, placeholder});
+        return placeholder;
+    }
+
+    bool close_field_forwards()
+    {
+        for (size_t i = 0; i < field_forwards.size(); ++i)
+        {
+            FieldForward forward = field_forwards[i];
+            if (sn_obj_fanin(module, forward.placeholder, 0) != SN_INVALID_ID)
+                continue;
+            std::vector<PartialDriver> drivers;
+            if (auto it = partial_value_drivers.find(forward.root); it != partial_value_drivers.end())
+                drivers = it->second;
+            const Type& type = forward.root->getType();
+            sn_obj_id_t value = SN_INVALID_ID;
+            if (!type.hasFixedRange() || append_selected_drivers(*forward.root, type, width(type), drivers))
+                value = slice_partial_drivers(drivers, forward.offset, forward.bits, forward.is_signed);
+            if (value == SN_INVALID_ID)
+            {
+                std::fprintf(stderr, "sn-slang: cannot resolve the read of a field of '%.*s' that is driven later\n",
+                             int(forward.root->name.size()), forward.root->name.data());
+                return false;
+            }
+            sn_obj_connect(module, forward.placeholder, 0, value);
+        }
+        return true;
+    }
+
     bool lower_structured_range(const ValueSymbol& symbol, uint32_t offset, uint32_t bits)
     {
         auto drivers = structured_drivers.find(&symbol);
@@ -3276,6 +3405,30 @@ struct ModuleImporter
         return cacheable;
     }
 
+    sn_obj_id_t slice_partial_drivers(const std::vector<PartialDriver>& drivers, uint32_t driver_offset,
+                                      uint32_t bits, bool is_signed)
+    {
+        std::vector<PartialDriver> pieces;
+        uint32_t covered = 0;
+        for (const auto& driver : drivers)
+        {
+            uint64_t first = std::max(uint64_t(driver_offset), uint64_t(driver.offset));
+            uint64_t end = std::min(uint64_t(driver_offset) + bits, uint64_t(driver.offset) + driver.width);
+            if (first < end)
+            {
+                uint32_t part = uint32_t(end - first);
+                uint32_t start = uint32_t(first - driver.offset);
+                sn_obj_id_t value = start == 0 && part == driver.width ? driver.value
+                    : sn_module_add_slice(module, driver.value, int32_t(start + part - 1), int32_t(start), nullptr);
+                pieces.push_back({uint32_t(first - driver_offset), part, value});
+                covered += part;
+            }
+        }
+        if (bits && covered == bits)
+            return materialize_partial_drivers(bits, is_signed, pieces);
+        return SN_INVALID_ID;
+    }
+
     // Reads bits [offset, offset + bits) of a symbol from the partial drivers that already cover
     // them; returns SN_INVALID_ID when the range is not completely covered.
     sn_obj_id_t lower_partial_driven_range(const ValueSymbol* root, uint32_t offset, uint32_t bits,
@@ -3304,31 +3457,10 @@ struct ModuleImporter
                 }
             }
         }
-        if (drivers)
-        {
-            std::vector<PartialDriver> pieces;
-            uint32_t covered = 0;
-            for (const auto& driver : *drivers)
-            {
-                uint64_t first = std::max(uint64_t(driver_offset), uint64_t(driver.offset));
-                uint64_t end = std::min(uint64_t(driver_offset) + bits,
-                                        uint64_t(driver.offset) + driver.width);
-                if (first < end)
-                {
-                    uint32_t part = uint32_t(end - first);
-                    uint32_t start = uint32_t(first - driver.offset);
-                    sn_obj_id_t value = start == 0 && part == driver.width ? driver.value
-                        : sn_module_add_slice(module, driver.value, int32_t(start + part - 1),
-                                              int32_t(start), nullptr);
-                    pieces.push_back({uint32_t(first - driver_offset), part, value});
-                    covered += part;
-                }
-            }
-            if (bits && covered == bits)
-                return materialize_partial_drivers(bits, is_signed, pieces);
-        }
-        return SN_INVALID_ID;
+        return drivers ? slice_partial_drivers(*drivers, driver_offset, bits, is_signed) : SN_INVALID_ID;
     }
+
+    std::unordered_map<const Expression*, sn_obj_id_t> recurrence_inputs;
 
     sn_obj_id_t lower_expression(const Expression& expression)
     {
@@ -3353,6 +3485,8 @@ struct ModuleImporter
                 !assignments.contains(root) &&
                 !primitive_value_drivers.contains(root))
             {
+                if (auto it = recurrence_inputs.find(&expression); it != recurrence_inputs.end())
+                    return it->second;
                 if (!lower_structured_range(*root, offset, width(*expression.type)))
                     return SN_INVALID_ID;
                 sn_obj_id_t partial = lower_partial_driven_range(root, offset, width(*expression.type),
@@ -4595,6 +4729,9 @@ struct ModuleImporter
                 if (partial != SN_INVALID_ID)
                     return partial;
             }
+            if (lvalue && root && bits && !active_procedural_values &&
+                only_disjoint_structured_in_flight(*root, root_offset, bits))
+                return forward_field_read(*root, root_offset, bits, member->type->isSigned());
             sn_obj_id_t value = lower_expression(member->value());
             if (offset == UINT64_MAX || !bits || value == SN_INVALID_ID ||
                 offset + bits > sn_obj_width(module, value) || offset + bits > uint64_t(INT32_MAX) + 1)
@@ -5584,6 +5721,76 @@ struct ModuleImporter
             register_structured_driver(member->value(), assignment);
     }
 
+    sn_obj_id_t lower_structured_rhs(const AssignmentExpression& assignment)
+    {
+        const Expression& rhs = assignment.right();
+        if (!rhs.unwrapImplicitConversions().as_if<ConditionalExpression>())
+            return lower_expression(rhs);
+        std::string error;
+        auto target = analyze_lvalue(assignment.left(), error);
+        const ValueSymbol* root = nullptr;
+        uint32_t offset = 0;
+        std::vector<const Expression*> reads;
+        int64_t shift = 0;
+        if (!target || !static_lvalue_span(*target, root, offset) || !root ||
+            !lane_shifted_reads(rhs, *root, offset, target->width, reads, shift) || reads.empty() ||
+            std::abs(shift) >= target->width)
+            return lower_expression(rhs);
+
+        uint32_t bits = target->width;
+        uint32_t count = uint32_t(std::abs(shift));
+        uint32_t start = shift < 0 ? offset - count : offset + bits;
+        if (!lower_structured_range(*root, start, count))
+            return SN_INVALID_ID;
+        sn_obj_id_t seed = lower_partial_driven_range(root, start, count, false);
+        if (seed == SN_INVALID_ID && root->getType().hasFixedRange())
+        {
+            std::vector<PartialDriver> parts;
+            auto collect = [&](const SelectedValue& part, uint32_t pos, uint32_t stride) {
+                if (pos < start || pos >= start + count || stride != 1 || !selected_assignments.contains(part))
+                    return true;
+                auto value = lower_selected(part);
+                if (value == SN_INVALID_ID)
+                    return false;
+                parts.push_back({pos - start, 1, value});
+                return true;
+            };
+            if (!visit_selections(*root, root->getType(), width(root->getType()), std::nullopt, collect))
+                return SN_INVALID_ID;
+            if (parts.size() == count)
+                seed = materialize_partial_drivers(count, false, parts);
+        }
+        if (seed == SN_INVALID_ID)
+            return lower_expression(rhs);
+
+        // Each lane depends on just one earlier bit. Compute its two cofactors
+        // in parallel, then select them in dependency order, without a LOOP.
+        sn_obj_id_t cofactors[2];
+        for (int value = 0; value < 2; ++value)
+        {
+            sn_obj_id_t input = mask_constant(bits, value);
+            for (auto* read : reads)
+                recurrence_inputs.emplace(read, input);
+            cofactors[value] = lower_expression(rhs);
+            for (auto* read : reads)
+                recurrence_inputs.erase(read);
+            if (cofactors[value] == SN_INVALID_ID)
+                return SN_INVALID_ID;
+        }
+        auto bit = [&](sn_obj_id_t word, uint32_t i) {
+            return sn_module_add_slice(module, word, int32_t(i), int32_t(i), nullptr);
+        };
+        std::vector<sn_obj_id_t> lanes(bits);
+        for (uint32_t n = 0; n < bits; ++n)
+        {
+            uint32_t i = shift < 0 ? n : bits - 1 - n;
+            sn_obj_id_t prev = n < count ? bit(seed, shift < 0 ? n : count - 1 - n)
+                                         : lanes[uint32_t(i + shift)];
+            lanes[i] = sn_module_add_mux(module, prev, bit(cofactors[1], i), bit(cofactors[0], i), nullptr);
+        }
+        return sn_module_add_concat(module, bits, lanes.data(), nullptr);
+    }
+
     bool lower_structured_assignment(const AssignmentExpression& assignment)
     {
         if (lowered_structured.contains(&assignment))
@@ -5598,7 +5805,7 @@ struct ModuleImporter
                          path.c_str(), line);
             return false;
         }
-        sn_obj_id_t rhs = lower_expression(assignment.right());
+        sn_obj_id_t rhs = lower_structured_rhs(assignment);
         bool success = rhs != SN_INVALID_ID && bind_lvalue(assignment.left(), rhs);
         lowering_structured.erase(&assignment);
         if (success)
@@ -5948,6 +6155,7 @@ struct ModuleImporter
         };
         ClockKey clock;
         std::unordered_map<const ValueSymbol*, SparseAccess> sparse;
+        std::unordered_map<const ValueSymbol*, std::vector<int64_t>> loop_indices;
 
         /**Function*************************************************************
 
@@ -6090,6 +6298,48 @@ struct ModuleImporter
             disqualify(expression.symbol, expression.sourceRange.start());
         }
 
+        // A fixed loop reading bank[i] is not a dynamic memory port. Track
+        // only the direct induction variable, without revisiting the body or
+        // changing eligibility of writes.
+        void handle(const ForLoopStatement& loop)
+        {
+            if (candidates.empty() || loop.loopVars.size() != 1 || !loop.initializers.empty() ||
+                !loop.stopExpr || loop.steps.size() != 1)
+                return visitDefault(loop);
+            auto* var = loop.loopVars[0];
+            auto* step = loop.steps[0]->unwrapImplicitConversions().as_if<UnaryExpression>();
+            if (!step || (step->op != UnaryOperator::Postincrement && step->op != UnaryOperator::Preincrement) ||
+                referenced_value(step->operand()) != var || !var->getInitializer())
+                return visitDefault(loop);
+            AssignedSymbols written;
+            loop.body.visit(written);
+            if (written.has_call || written.unresolved_target || written.assigned.contains(var))
+                return visitDefault(loop);
+            EvalContext context(*importer.body->parentInstance);
+            EvalFrameGuard frame(context, true);
+            auto initial = var->getInitializer()->eval(context);
+            auto* local = initial ? context.createLocal(var, std::move(initial)) : nullptr;
+            std::vector<int64_t> indices;
+            while (local && indices.size() <= 4096)
+            {
+                auto stop = loop.stopExpr->eval(context);
+                if (!stop || !stop.isInteger() || stop.integer().hasUnknown())
+                    break;
+                if (!stop.isTrue())
+                {
+                    loop_indices.emplace(var, std::move(indices));
+                    visitDefault(loop);
+                    loop_indices.erase(var);
+                    return;
+                }
+                auto index = local->isInteger() ? local->integer().as<int64_t>() : std::nullopt;
+                if (!index || !step->eval(context))
+                    break;
+                indices.push_back(*index);
+            }
+            visitDefault(loop);
+        }
+
         void handle(const ElementSelectExpression& expression)
         {
             if (!ValueExpressionBase::isKind(expression.value().kind))
@@ -6099,6 +6349,9 @@ struct ModuleImporter
             {
                 if (auto index = importer.constant_integer(expression.selector()))
                     sparse[symbol].reads.insert(*index);
+                else if (auto it = loop_indices.find(referenced_value(expression.selector()));
+                         it != loop_indices.end())
+                    sparse[symbol].reads.insert(it->second.begin(), it->second.end());
                 else
                     sparse[symbol].unsupported = true;
             }
@@ -7445,7 +7698,8 @@ struct ModuleImporter
                     return true;
                 // An index within a subword cannot select a sibling subword.
                 // Use the same spans as a constant assignment for each possible index.
-                if ((second && width(*second) > 1) || (!offset && !span && !element->constant_index))
+                if ((first && first->isStruct() && !first->hasFixedRange()) || (second && width(*second) > 1) ||
+                    (!offset && !span && !element->constant_index))
                 {
                     sn_lvalue_t item{sn_lvalue_t::array_element_t{element->symbol, element->selector, index},
                                      lvalue.width, true};
@@ -8555,9 +8809,11 @@ struct ModuleImporter
             if (has_direct_selected_driver(word) || selected_assignments.contains(outer) ||
                 selected_values.contains(outer) || values.contains(word.symbol) || assignments.contains(word.symbol))
             {
-                std::fprintf(stderr, "sn-slang: whole and partial drivers overlap for '%.*s[%lld][%lld]'\n",
-                             int(word.symbol->name.size()), word.symbol->name.data(),
-                             static_cast<long long>(word.index), static_cast<long long>(word.bit));
+                std::string selection = "[" + std::to_string(word.index) + "]";
+                if (word.has_bit())
+                    selection += "[" + std::to_string(word.bit) + "]";
+                std::fprintf(stderr, "sn-slang: whole and partial drivers overlap for '%.*s%s'\n",
+                             int(word.symbol->name.size()), word.symbol->name.data(), selection.c_str());
                 return false;
             }
         }
@@ -9217,6 +9473,7 @@ struct ModuleImporter
                     bool element_wise = last < uint32_t(range.width());
                     for (uint32_t ordinal = first; element_wise && ordinal <= last; ordinal++)
                         element_wise = has_selected_target(environment, element_at(ordinal)) ||
+                                       split_words.contains(element_at(ordinal)) ||
                                        (child && width(*child) > 1);
                     if (element_wise)
                     {
@@ -12641,7 +12898,7 @@ struct ModuleImporter
                 return false;
             sn_obj_connect(module, input, 0, word);
         }
-        return true;
+        return close_field_forwards();
     }
 
     // Scalar cells store pins in Liberty order. RTL stubs can declare them
@@ -13832,6 +14089,57 @@ static bool check_merged_ansi_ports(const InstanceBodySymbol& body)
     return true;
 }
 
+// -c -x accepts a module or package that several files define identically (for example pickled copies of one
+// source). A copy only counts as identical when its context is too: the other top-level items of its compilation
+// unit (parameters, typedefs, imports) can change what the definition means. Definitions in different libraries
+// and a package that shares a name with a module do not conflict. Any other duplicate stays an error because the
+// winner would depend on file order.
+static bool check_duplicate_definitions(driver::Driver& driver)
+{
+    struct Definition
+    {
+        const syntax::SyntaxTree* tree;
+        std::string text;
+    };
+    std::map<std::tuple<const SourceLibrary*, bool, std::string>, Definition> first;
+    std::unordered_map<const syntax::SyntaxTree*, std::string> contexts;
+    auto context_of = [&](const syntax::SyntaxTree* tree) -> const std::string& {
+        auto [it, added] = contexts.try_emplace(tree);
+        if (added)
+            for (const auto* member : tree->root().as<syntax::CompilationUnitSyntax>().members)
+                if (member && !syntax::ModuleDeclarationSyntax::isKind(member->kind))
+                    it->second += member->toString();
+        return it->second;
+    };
+    bool ok = true;
+    for (const auto& tree : driver.syntaxTrees)
+    {
+        const auto& root = tree->root();
+        if (root.kind != syntax::SyntaxKind::CompilationUnit)
+            continue;
+        for (const auto* member : root.as<syntax::CompilationUnitSyntax>().members)
+        {
+            if (!member || !syntax::ModuleDeclarationSyntax::isKind(member->kind))
+                continue;
+            const auto& declaration = member->as<syntax::ModuleDeclarationSyntax>();
+            std::string name(declaration.header->name.valueText());
+            auto key = std::make_tuple(tree->getSourceLibrary(), member->kind == syntax::SyntaxKind::PackageDeclaration,
+                                       name);
+            auto [it, inserted] = first.try_emplace(key, Definition{tree.get(), declaration.toString()});
+            if (inserted)
+                continue;
+            if (it->second.text != declaration.toString() ||
+                (it->second.tree != tree.get() && context_of(it->second.tree) != context_of(tree.get())))
+            {
+                std::fprintf(stderr, "sn-slang: error: '%s' is defined differently in more than one file\n",
+                             name.c_str());
+                ok = false;
+            }
+        }
+    }
+    return ok;
+}
+
 static bool discover_body(const Compilation& compilation, const InstanceBodySymbol& candidate,
                           std::vector<const InstanceBodySymbol*>& postorder,
                           std::unordered_set<const InstanceBodySymbol*>& active,
@@ -14199,6 +14507,8 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
         // Legacy tools accept a hierarchical name in a constant expression; Slang rejects it.
         driver.options.compilationFlags.at(CompilationFlags::AllowHierarchicalConst) = true;
     }
+    if (approximate)
+        driver.options.warningOptions.emplace_back("no-duplicate-definition");
     // A default time scale avoids a compilation error when concatenated pickles mix modules with and without an
     // explicit `timescale directive. Timing controls are still interpreted by the normal SN timing-pattern code.
     driver.options.timeScale = "1ns/1ns";
@@ -14270,6 +14580,8 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
     for (int i = 0; i < library_unit_count; i++)
         if (!add_library_unit(driver, library_units[i], legacy, unknown_policy == SN_SLANG_UNKNOWN_WARN_DROP))
             return nullptr;
+    if (approximate && !check_duplicate_definitions(driver))
+        return nullptr;
 
     sn_library_t* parsed_library = nullptr;
     std::unordered_set<std::string> rtl_cells;
