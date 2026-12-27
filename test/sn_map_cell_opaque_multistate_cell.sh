@@ -89,7 +89,7 @@ if ! "$ABC" -f strict.abc > strict.log 2>&1; then
     cat strict.log
 fi
 grep -q 'partition extraction failed' strict.log || { cat strict.log; fail "default behavior changed"; }
-printf '@read -M top top.sn\n@read_lib toy.lib\n@map_cell -f\n@write mapped.v\n' > t.abc
+printf '@read -M top top.sn\n@read_lib toy.lib\n@map_cell -N 2 -c -r -f\n@write mapped.v\n' > t.abc
 "$ABC" -f t.abc > t.log 2>&1 || { cat t.log; fail "@map_cell failed"; }
 grep -q 'refused' t.log && { cat t.log; fail "@map_cell refused a module with a multi-state cell"; }
 

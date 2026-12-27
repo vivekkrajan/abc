@@ -220,7 +220,8 @@ static inline int sn_map_class_compare(const void* a, const void* b)
 
 ***********************************************************************/
 static inline bool sn_map_cell_classes(sn_design_t* d, const uint8_t* reachable, sn_port_facts_t* facts,
-    sn_map_class_t* order, sn_map_cell_stats_t* stats, const char** reason, sn_profile_t* monitor)
+    sn_map_class_t* order, sn_map_cell_stats_t* stats, const char** reason, sn_profile_t* monitor,
+    bool opaque_multistate)
 {
     st__table* classes = st__init_table(Sn_AigKeyCompare,Sn_AigKeyHash);
     bool ok = classes != NULL;
@@ -233,7 +234,7 @@ static inline bool sn_map_cell_classes(sn_design_t* d, const uint8_t* reachable,
         sn_blast_boundary_init(&boundary);
         uint64_t raw, folded;
         stats->failed_module = id;
-        Mini_Aig_t* aig = sn_map_cell_partition(d,id,facts,&boundary,&raw,&folded,reason,NULL,false);
+        Mini_Aig_t* aig = sn_map_cell_partition(d,id,facts,&boundary,&raw,&folded,reason,NULL,opaque_multistate);
         ok = aig != NULL;
         if (ok && boundary.cos.size)
         {
@@ -308,7 +309,8 @@ static inline bool sn_design_map_cell_hierarchy_bound(sn_design_t* design, sn_mo
     {
         if (profile) started = Abc_ClockHr();
         order = (sn_map_class_t*)calloc(count, sizeof(*order));
-        if (!order || !sn_map_cell_classes(design,reachable,constants,order,stats,reason,monitor)) goto cleanup;
+        if (!order || !sn_map_cell_classes(design,reachable,constants,order,stats,reason,monitor,opaque_multistate))
+            goto cleanup;
         if (profile) profile->classes = Abc_ClockHr() - started;
     }
     sn_design_begin_rebuild(design);
