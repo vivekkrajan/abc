@@ -162,12 +162,13 @@ cleanup:
 ***********************************************************************/
 static inline Mini_Aig_t* sn_map_cell_partition(const sn_design_t* d, sn_module_id_t id,
     sn_port_facts_t* facts, sn_blast_boundary_t* boundary, uint64_t* raw, uint64_t* folded,
-    const char** reason, sn_map_cell_profile_t* profile)
+    const char** reason, sn_map_cell_profile_t* profile, bool opaque_multistate)
 {
     abctime start = profile ? Abc_ClockHr() : 0;
     sn_blast_options_t options = sn_blast_default_options();
     options.abstract_instances = true;
     options.opaque_sequential_gates = true;
+    options.opaque_multistate_gates = opaque_multistate;
     if (facts)
     {
         options.port_constant = sn_port_constant;
@@ -232,7 +233,7 @@ static inline bool sn_map_cell_classes(sn_design_t* d, const uint8_t* reachable,
         sn_blast_boundary_init(&boundary);
         uint64_t raw, folded;
         stats->failed_module = id;
-        Mini_Aig_t* aig = sn_map_cell_partition(d,id,facts,&boundary,&raw,&folded,reason,NULL);
+        Mini_Aig_t* aig = sn_map_cell_partition(d,id,facts,&boundary,&raw,&folded,reason,NULL,false);
         ok = aig != NULL;
         if (ok && boundary.cos.size)
         {
@@ -258,7 +259,8 @@ static inline bool sn_map_cell_classes(sn_design_t* d, const uint8_t* reachable,
 static inline bool sn_design_map_cell_hierarchy_bound(sn_design_t* design, sn_module_id_t root,
     Mio_Library_t* mio, sn_map_cell_partition_fn map, void* context,
     sn_map_cell_stats_t* stats, const char** reason, sn_map_cell_profile_t* profile,
-    bool propagate, bool reuse, FILE* progress, sn_mio_binding_t* checked, sn_profile_t* monitor)
+    bool propagate, bool reuse, FILE* progress, sn_mio_binding_t* checked, sn_profile_t* monitor,
+    bool opaque_multistate)
 {
     size_t count = design->modules.size;
     uint8_t* reachable = (uint8_t*)calloc(count, 1);
@@ -331,7 +333,7 @@ static inline bool sn_design_map_cell_hierarchy_bound(sn_design_t* design, sn_mo
         sn_blast_boundary_t boundary;
         sn_blast_boundary_init(&boundary);
         uint64_t raw, folded;
-        Mini_Aig_t* aig = sn_map_cell_partition(design,id,constants,&boundary,&raw,&folded,reason,profile);
+        Mini_Aig_t* aig = sn_map_cell_partition(design,id,constants,&boundary,&raw,&folded,reason,profile,opaque_multistate);
         if (!aig) { sn_blast_boundary_destroy(&boundary); goto cleanup; }
         if (!boundary.cos.size)
         {
@@ -436,7 +438,7 @@ static inline bool sn_design_map_cell_hierarchy_options(sn_design_t* design, sn_
     bool propagate, bool reuse, FILE* progress)
 {
     return sn_design_map_cell_hierarchy_bound(design, root, mio, map, context, stats, reason, profile,
-                                               propagate, reuse, progress, NULL, NULL);
+                                               propagate, reuse, progress, NULL, NULL, false);
 }
 
 static inline bool sn_design_map_cell_hierarchy_profile(sn_design_t* design, sn_module_id_t root,
