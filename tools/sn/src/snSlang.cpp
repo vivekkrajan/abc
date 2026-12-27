@@ -58,6 +58,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <map>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -13833,10 +13834,27 @@ static bool check_merged_ansi_ports(const InstanceBodySymbol& body)
 }
 
 // -c -x accepts a module or package that several files define identically (for example pickled copies of one
-// source), but two different definitions of the same name stay an error because the winner would depend on file order.
+// source). A copy only counts as identical when its context is too: the other top-level items of its compilation
+// unit (parameters, typedefs, imports) can change what the definition means. Definitions in different libraries
+// and a package that shares a name with a module do not conflict. Any other duplicate stays an error because the
+// winner would depend on file order.
 static bool check_duplicate_definitions(driver::Driver& driver)
 {
-    std::unordered_map<std::string, std::string> first;
+    struct Definition
+    {
+        const syntax::SyntaxTree* tree;
+        std::string text;
+    };
+    std::map<std::tuple<const SourceLibrary*, bool, std::string>, Definition> first;
+    std::unordered_map<const syntax::SyntaxTree*, std::string> contexts;
+    auto context_of = [&](const syntax::SyntaxTree* tree) -> const std::string& {
+        auto [it, added] = contexts.try_emplace(tree);
+        if (added)
+            for (const auto* member : tree->root().as<syntax::CompilationUnitSyntax>().members)
+                if (member && !syntax::ModuleDeclarationSyntax::isKind(member->kind))
+                    it->second += member->toString();
+        return it->second;
+    };
     bool ok = true;
     for (const auto& tree : driver.syntaxTrees)
     {
@@ -13849,9 +13867,13 @@ static bool check_duplicate_definitions(driver::Driver& driver)
                 continue;
             const auto& declaration = member->as<syntax::ModuleDeclarationSyntax>();
             std::string name(declaration.header->name.valueText());
-            std::string text = declaration.toString();
-            auto [it, inserted] = first.emplace(name, text);
-            if (!inserted && it->second != text)
+            auto key = std::make_tuple(tree->getSourceLibrary(), member->kind == syntax::SyntaxKind::PackageDeclaration,
+                                       name);
+            auto [it, inserted] = first.try_emplace(key, Definition{tree.get(), declaration.toString()});
+            if (inserted)
+                continue;
+            if (it->second.text != declaration.toString() ||
+                (it->second.tree != tree.get() && context_of(it->second.tree) != context_of(tree.get())))
             {
                 std::fprintf(stderr, "sn-slang: error: '%s' is defined differently in more than one file\n",
                              name.c_str());
@@ -14299,11 +14321,11 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
             return nullptr;
     if (!driver.parseAllSources())
         return nullptr;
-    if (approximate && !check_duplicate_definitions(driver))
-        return nullptr;
     for (int i = 0; i < library_unit_count; i++)
         if (!add_library_unit(driver, library_units[i], legacy, unknown_policy == SN_SLANG_UNKNOWN_WARN_DROP))
             return nullptr;
+    if (approximate && !check_duplicate_definitions(driver))
+        return nullptr;
 
     sn_library_t* parsed_library = nullptr;
     std::unordered_set<std::string> rtl_cells;
